@@ -151,6 +151,31 @@ source install/setup.sh
 ros2 run data_cap capture_image_imu
 ```
 
+# Livox Mid-360
+示例程序和 ROS 1、ROS 2 节点在安装 [Livox-SDK2](https://github.com/Livox-SDK/Livox-SDK2) 后接收 Livox Mid-360。没有该 SDK 时，同样的程序仍可编译，只是雷达功能关闭。
+
+```c
+git clone https://github.com/Livox-SDK/Livox-SDK2.git
+cd Livox-SDK2
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+make -j
+sudo make install
+```
+
+本仓库旁边的源码目录会被自动找到。否则在配置时传入 `-DLIVOX_SDK2_DIR=/path/to/Livox-SDK2`（目录中需要有 `include/` 和 `build/sdk_core/`）。
+
+连接雷达的网卡必须是 `192.168.1.x`。相机板的 PPS 和 GPRMC 接到雷达后，雷达上报 GPS 时间，等于 2020-01-01 加上相机时间戳。保存和发布的时间戳已减去 `1577836800`，与相机时间同一基准。`CYPERSTEREO_LIVOX=0` 关闭雷达。`CYPERSTEREO_LIVOX_HOST_IP` 指定主机地址（默认取本机第一个 `192.168.1.x`）。
+
+检测到雷达时，`save_image_imu` 写入 `./lidar/points/*.pcd`、`./lidar/imu.csv`、`./lidar/frames.csv` 和 `./lidar/sync.csv`。`capture_image_imu` 只打印雷达状态，不保存。
+
+ROS 1 和 ROS 2 用同一时间基准发布 `/lidar/points`（`sensor_msgs/PointCloud2`，坐标系 `lidar`，字段 `x y z intensity tag timestamp`）和 `/lidar/imu`（`sensor_msgs/Imu`，坐标系 `lidar_imu`，加速度单位 m/s²）。相机 IMU 仍在 `imu0`。ROS 节点默认不落盘，需要时打开：
+
+```c
+rosrun CyperstereoRos capture_image_imu _save_lidar:=true
+ros2 run data_cap capture_image_imu --ros-args -p save_lidar:=true
+```
+
 # 6. 运行示例
 ```c
 # 保存图像和 IMU 示例

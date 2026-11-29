@@ -28,6 +28,7 @@
 #include "../src/usb/uvc/six_camera_isp.h"
 #include "../src/usb/uvc/tic_toc.h"
 #include "../src/usb/uvc/thread_priority.h"
+#include "../src/lidar/livox_recorder.h"
 #ifdef __linux__
 #include "mjpeg_preview.h"
 #endif
@@ -573,8 +574,12 @@ static int run(int argc, char *argv[]) {
       cyperstereo::SetStreamData(frame_info, data, continuation);
     });
   stream.Start();
-  
-  
+
+  // A Livox lidar on the network is reported (packet rates, time_type and the
+  // live lidar-camera offset) like GNSS; save_image_imu records it.
+  cyperstereo::LivoxRecorder lidar;
+  lidar.Start(cyperstereo::LivoxRecorder::Options{});
+
   TicToc t_frame;
   int count = 0;
   // Steady-state frame timing. The first frames pay thread/cache startup,
@@ -787,6 +792,7 @@ static int run(int argc, char *argv[]) {
       imu_data = frame_info.framestream.imu;
       gnss_data = frame_info.framestream.gnss;
     }
+    lidar.NoteCameraTime(image_timestamp);
     if (is_smartsens) {
       const cv::Mat *raw_planes[4] = {
           &left_image, &right_image, &left_front_image, &right_front_image};
@@ -1145,6 +1151,7 @@ static int run(int argc, char *argv[]) {
     if (max_frames > 0 && count >= max_frames) break;
   }
   frame_time.Print(true);
+  lidar.Stop();
   stream.Stop();
   if (show_preview)
     cv::destroyAllWindows();

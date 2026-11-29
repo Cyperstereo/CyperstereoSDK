@@ -11,17 +11,20 @@
 #include <string>
 #include <stdio.h>
 #include <sensor_msgs/Imu.h>
+#include <sensor_msgs/PointCloud2.h>
 #include <sensor_msgs/Temperature.h>
 #include <sensor_msgs/Image.h>
 #include <sensor_msgs/image_encodings.h>
 #include <std_msgs/Header.h>
 #include <boost/make_shared.hpp>
 #include <array>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <opencv2/opencv.hpp>
 #include "../../src/usb/uvc/camera_output.h"
 #include "../../src/usb/uvc/six_camera_isp.h"
+#include "../../src/lidar/livox_recorder.h"
 using namespace std;
 
 const double g = 9.7887;
@@ -55,6 +58,44 @@ class Bgr8MessagePool {
   std::vector<sensor_msgs::ImagePtr> pool_;
 };
 
+static void PublishLidarCloud(const ros::Publisher &pub,
+                              const std::vector<cyperstereo::LivoxPointView> &pts) {
+  if (pts.empty()) return;
+  sensor_msgs::PointCloud2 cloud;
+  cloud.header.stamp = ros::Time(pts.front().timestamp);
+  cloud.header.frame_id = "lidar";
+  cloud.height = 1;
+  cloud.width = static_cast<uint32_t>(pts.size());
+  cloud.is_bigendian = false;
+  cloud.is_dense = false;
+  cloud.point_step = 32;
+  cloud.row_step = cloud.point_step * cloud.width;
+  const uint8_t types[] = {sensor_msgs::PointField::FLOAT32, sensor_msgs::PointField::FLOAT32,
+                           sensor_msgs::PointField::FLOAT32, sensor_msgs::PointField::FLOAT32,
+                           sensor_msgs::PointField::UINT8, sensor_msgs::PointField::FLOAT64};
+  const char *names[] = {"x", "y", "z", "intensity", "tag", "timestamp"};
+  const uint32_t offsets[] = {0, 4, 8, 12, 16, 24};
+  for (int i = 0; i < 6; ++i) {
+    sensor_msgs::PointField field;
+    field.name = names[i];
+    field.offset = offsets[i];
+    field.datatype = types[i];
+    field.count = 1;
+    cloud.fields.push_back(field);
+  }
+  cloud.data.resize(cloud.row_step);
+  for (size_t i = 0; i < pts.size(); ++i) {
+    uint8_t *d = cloud.data.data() + i * cloud.point_step;
+    std::memcpy(d + 0, &pts[i].x, 4);
+    std::memcpy(d + 4, &pts[i].y, 4);
+    std::memcpy(d + 8, &pts[i].z, 4);
+    std::memcpy(d + 12, &pts[i].intensity, 4);
+    std::memcpy(d + 16, &pts[i].tag, 1);
+    std::memcpy(d + 24, &pts[i].timestamp, 8);
+  }
+  pub.publish(cloud);
+}
+
 static cv::Mat WrapBgr8(const sensor_msgs::ImagePtr &msg) {
   return cv::Mat(static_cast<int>(msg->height), static_cast<int>(msg->width),
                  CV_8UC3, msg->data.data(), msg->step);
@@ -76,9 +117,34 @@ int main(int argc, char *argv[]) {
         "/cam" + std::to_string(i) + "/temperature", 10);
   }
   ros::Publisher IMU_pub = nh.advertise<sensor_msgs::Imu>("imu0", 1000);
+  ros::Publisher lidar_pub = nh.advertise<sensor_msgs::PointCloud2>("/lidar/points", 100);
+  ros::Publisher lidar_imu_pub = nh.advertise<sensor_msgs::Imu>("/lidar/imu", 1000);
+  bool save_lidar = false;
+  ros::NodeHandle("~").param("save_lidar", save_lidar, false);
+  cyperstereo::LivoxRecorder lidar;
+  lidar.SetPointCallback([&](const std::vector<cyperstereo::LivoxPointView> &pts) {
+    PublishLidarCloud(lidar_pub, pts);
+  });
+  lidar.SetImuCallback([&](const cyperstereo::LivoxImuView &sample) {
+    sensor_msgs::Imu imu_msg;
+    imu_msg.header.stamp = ros::Time(sample.timestamp);
+    imu_msg.header.frame_id = "lidar_imu";
+    imu_msg.angular_velocity.x = sample.gyro_x;
+    imu_msg.angular_velocity.y = sample.gyro_y;
+    imu_msg.angular_velocity.z = sample.gyro_z;
+    imu_msg.linear_acceleration.x = sample.acc_x;
+    imu_msg.linear_acceleration.y = sample.acc_y;
+    imu_msg.linear_acceleration.z = sample.acc_z;
+    lidar_imu_pub.publish(imu_msg);
+  });
+  cyperstereo::LivoxRecorder::Options lidar_opt;
+  lidar_opt.save = save_lidar;
+  lidar_opt.gravity = g;
+  lidar.Start(lidar_opt);
   int imu_seq = 1;
   std::shared_ptr<cyperstereo::uvc::device> cyperstereo_device{nullptr};
   if (!cyperstereo::FindCyperstereoDevices(cyperstereo_device)) {
+    lidar.Stop();
     return 0;
   }
   cyperstereo::FrameInfo frame_info{};
@@ -173,6 +239,7 @@ int main(int argc, char *argv[]) {
       }
       imu_data = frame_info.framestream.imu;
     }
+    lidar.NoteCameraTime(image_timestamp);
 
     const bool half_res_lanes = is_bayer && process_cameras >= 4 &&
         IsSmartSensHalfResLaneLayout(six_image,
@@ -308,6 +375,7 @@ int main(int argc, char *argv[]) {
     ros::spinOnce();
   }
   cyperstereo::uvc::stop_streaming(*cyperstereo_device);
-  
+  lidar.Stop();
+
   return 0;
 }

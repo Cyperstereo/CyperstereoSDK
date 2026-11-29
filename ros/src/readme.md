@@ -23,7 +23,9 @@ AR0234 六路固件启用与 samples/save_image_imu 相同的六路 ISP：
 
 六路使用同一个硬件图像时间戳；C1/C2 保持 SDK 的 180° 旋转，C5 与 capture/save 一样做垂直翻转。
 `/cam2` 和 `/cam3` 在该固件下由原来的拼接平面改为独立 C3/C4，订阅端应按上表更新尺寸及对应关系。
-温度话题 `/cam0/temperature` 至 `/cam5/temperature` 使用对应相机的有效遥测；IMU 保持 `imu0`。
+温度话题 `/cam0/temperature` 至 `/cam5/temperature` 使用对应相机的有效遥测；相机 IMU 保持 `imu0`。
+
+安装 Livox-SDK2 后，节点同时发布 Mid-360：`/lidar/points`（`sensor_msgs/PointCloud2`，坐标系 `lidar`）和 `/lidar/imu`（坐标系 `lidar_imu`）。时间戳与图像、`imu0` 同为相机时间。默认不保存；`rosrun CyperstereoRos capture_image_imu _save_lidar:=true` 额外写入 `./lidar`。未找到 SDK 时节点照常编译，雷达话题没有数据。
 非 AR0234 六路固件继续使用原有相机数量和处理路径。
 
 ISP 直接写入可复用的 ROS 消息缓冲；只有所有订阅者都释放后才复用，避免覆盖仍在发送的图像。

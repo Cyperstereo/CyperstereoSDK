@@ -160,6 +160,31 @@ source install/setup.sh
 ros2 run data_cap capture_image_imu
 ```
 
+# Livox Mid-360
+The samples and both ROS nodes receive a Livox Mid-360 when [Livox-SDK2](https://github.com/Livox-SDK/Livox-SDK2) is installed. Without the SDK the same binaries still build, with lidar disabled.
+
+```c
+git clone https://github.com/Livox-SDK/Livox-SDK2.git
+cd Livox-SDK2
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+make -j
+sudo make install
+```
+
+A source tree next to this repository is picked up automatically. Otherwise pass `-DLIVOX_SDK2_DIR=/path/to/Livox-SDK2` (the tree must contain `include/` and `build/sdk_core/`).
+
+The host NIC facing the lidar must be on `192.168.1.x`. PPS and GPRMC from the camera board make the lidar report GPS time, which is 2020-01-01 plus the camera timestamp. Saved and published stamps have `1577836800` subtracted, so they share the camera time base. `CYPERSTEREO_LIVOX=0` disables lidar. `CYPERSTEREO_LIVOX_HOST_IP` overrides the host address (default: the first local `192.168.1.x`).
+
+`save_image_imu` writes `./lidar/points/*.pcd`, `./lidar/imu.csv`, `./lidar/frames.csv` and `./lidar/sync.csv` when a lidar is found. `capture_image_imu` prints lidar status and does not save.
+
+ROS 1 and ROS 2 publish the same time base on `/lidar/points` (`sensor_msgs/PointCloud2`, frame `lidar`, fields `x y z intensity tag timestamp`) and `/lidar/imu` (`sensor_msgs/Imu`, frame `lidar_imu`, acceleration in m/s²). Camera IMU stays on `imu0`. Saving from the ROS node is off unless requested:
+
+```c
+rosrun CyperstereoRos capture_image_imu _save_lidar:=true
+ros2 run data_cap capture_image_imu --ros-args -p save_lidar:=true
+```
+
 # 6.Run Samples
 ```c
 #save image and imu samples  

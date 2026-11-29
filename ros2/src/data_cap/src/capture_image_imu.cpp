@@ -13,6 +13,7 @@
 #include <iostream>
 #include <fstream>
 #include <vector>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -21,10 +22,12 @@
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "sensor_msgs/msg/imu.hpp"
+#include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/msg/temperature.hpp"
 
 #include "../../../../src/usb/uvc/camera_output.h"
 #include "../../../../src/usb/uvc/six_camera_isp.h"
+#include "../../../../src/lidar/livox_recorder.h"
 
 const double g = 9.7887;
 CYPERSTEREO_USE_NAMESPACE
@@ -32,12 +35,53 @@ CYPERSTEREO_USE_NAMESPACE
 using namespace std;
 using namespace std::chrono_literals;
 
+static void PublishLidarCloud(
+    const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pub,
+    const std::vector<cyperstereo::LivoxPointView> &pts) {
+    if (pts.empty()) return;
+    sensor_msgs::msg::PointCloud2 cloud;
+    cloud.header.stamp = rclcpp::Time(static_cast<int64_t>(pts.front().timestamp * 1e9));
+    cloud.header.frame_id = "lidar";
+    cloud.height = 1;
+    cloud.width = static_cast<uint32_t>(pts.size());
+    cloud.is_bigendian = false;
+    cloud.is_dense = false;
+    cloud.point_step = 32;
+    cloud.row_step = cloud.point_step * cloud.width;
+    const uint8_t types[] = {sensor_msgs::msg::PointField::FLOAT32, sensor_msgs::msg::PointField::FLOAT32,
+                             sensor_msgs::msg::PointField::FLOAT32, sensor_msgs::msg::PointField::FLOAT32,
+                             sensor_msgs::msg::PointField::UINT8, sensor_msgs::msg::PointField::FLOAT64};
+    const char *names[] = {"x", "y", "z", "intensity", "tag", "timestamp"};
+    const uint32_t offsets[] = {0, 4, 8, 12, 16, 24};
+    for (int i = 0; i < 6; ++i) {
+        sensor_msgs::msg::PointField field;
+        field.name = names[i];
+        field.offset = offsets[i];
+        field.datatype = types[i];
+        field.count = 1;
+        cloud.fields.push_back(field);
+    }
+    cloud.data.resize(cloud.row_step);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        uint8_t *d = cloud.data.data() + i * cloud.point_step;
+        std::memcpy(d + 0, &pts[i].x, 4);
+        std::memcpy(d + 4, &pts[i].y, 4);
+        std::memcpy(d + 8, &pts[i].z, 4);
+        std::memcpy(d + 12, &pts[i].intensity, 4);
+        std::memcpy(d + 16, &pts[i].tag, 1);
+        std::memcpy(d + 24, &pts[i].timestamp, 8);
+    }
+    pub->publish(cloud);
+}
+
 class CameraImuPublisher : public rclcpp::Node
 {
 
 private:
     std::array<rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr, 6> cam_image_pub;
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_pub;
+    rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr lidar_imu_pub;
 
     std::array<rclcpp::Publisher<sensor_msgs::msg::Temperature>::SharedPtr, 6> temperature_pub;
 
@@ -54,6 +98,9 @@ public:
             cam_image_pub[i] = this->create_publisher<sensor_msgs::msg::Image>(
                 "/cam" + std::to_string(i) + "/image_raw", 10);
         imu_pub = this->create_publisher<sensor_msgs::msg::Imu>("/imu0", 1000);
+        lidar_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar/points", 100);
+        lidar_imu_pub = this->create_publisher<sensor_msgs::msg::Imu>("/lidar/imu", 1000);
+        this->declare_parameter<bool>("save_lidar", false);
         for (int i = 0; i < 6; ++i)
             temperature_pub[i] = this->create_publisher<sensor_msgs::msg::Temperature>(
                 "/cam" + std::to_string(i) + "/temperature", 10);
@@ -118,6 +165,27 @@ public:
 
         cyperstereo::uvc::start_streaming(*cyperstereo_device, 0);
 
+        cyperstereo::LivoxRecorder lidar;
+        lidar.SetPointCallback([this](const std::vector<cyperstereo::LivoxPointView> &pts) {
+            PublishLidarCloud(lidar_pub, pts);
+        });
+        lidar.SetImuCallback([this](const cyperstereo::LivoxImuView &sample) {
+            sensor_msgs::msg::Imu imu_msg;
+            imu_msg.header.stamp = rclcpp::Time(static_cast<int64_t>(sample.timestamp * 1e9));
+            imu_msg.header.frame_id = "lidar_imu";
+            imu_msg.angular_velocity.x = sample.gyro_x;
+            imu_msg.angular_velocity.y = sample.gyro_y;
+            imu_msg.angular_velocity.z = sample.gyro_z;
+            imu_msg.linear_acceleration.x = sample.acc_x;
+            imu_msg.linear_acceleration.y = sample.acc_y;
+            imu_msg.linear_acceleration.z = sample.acc_z;
+            lidar_imu_pub->publish(imu_msg);
+        });
+        cyperstereo::LivoxRecorder::Options lidar_opt;
+        lidar_opt.save = this->get_parameter("save_lidar").as_bool();
+        lidar_opt.gravity = g;
+        lidar.Start(lidar_opt);
+
         // Persistent per-camera buffers, swapped with the framestream planes
         // under the lock (O(1), like capture_image_imu) so the USB poll thread
         // is never blocked while we copy pixels. The *_color buffers hold the
@@ -180,6 +248,7 @@ public:
                 }
                 imu_data = frame_info.framestream.imu;
             }
+            lidar.NoteCameraTime(image_timestamp);
 
             cv_bridge::CvImage msg[6];
             int output_cameras = process_cameras;
@@ -328,6 +397,7 @@ public:
                 cam_image_pub[i]->publish(*msg[i].toImageMsg());
             
         }
+        lidar.Stop();
         cyperstereo::uvc::stop_streaming(*cyperstereo_device);
     }
 };

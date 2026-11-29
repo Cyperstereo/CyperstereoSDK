@@ -255,6 +255,12 @@ target_link_libraries(capture_image_imu
   Threads::Threads
 )
 
+option(CYPERSTEREO_WITH_LIVOX "Receive Livox Mid-360 data when Livox-SDK2 is found" ON)
+set(LIVOX_SDK2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../Livox-SDK2" CACHE PATH
+    "Livox-SDK2 source tree containing include/ and build/")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CyperstereoLivox.cmake")
+cyperstereo_use_livox(capture_image_imu "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+
 message(STATUS
   "Cyperstereo CPU tune=${CYPERSTEREO_CPU_TUNE} "
   "board=${TARGET_BOARD} arch='${CYPERSTEREO_ARCH_OPTION}' "

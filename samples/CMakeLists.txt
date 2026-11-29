@@ -299,6 +299,14 @@ add_executable(save_image_imu
 target_link_libraries(capture_image_imu Cyperlib ${OpenCV_LIBRARIES})
 target_link_libraries(save_image_imu Cyperlib ${OpenCV_LIBRARIES})
 
+# Optional Livox-SDK2 (Mid-360). See src/lidar/livox_recorder.h.
+option(CYPERSTEREO_WITH_LIVOX "Receive Livox Mid-360 data when Livox-SDK2 is found" ON)
+set(LIVOX_SDK2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../Livox-SDK2" CACHE PATH
+    "Livox-SDK2 source tree containing include/ and build/")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/CyperstereoLivox.cmake")
+cyperstereo_use_livox(capture_image_imu "${CMAKE_CURRENT_SOURCE_DIR}/..")
+cyperstereo_use_livox(save_image_imu "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
 option(CYPERSTEREO_BUILD_ISP_TESTS "Build Linux ISP bit-exact regression/benchmark tool" OFF)
 if(CYPERSTEREO_BUILD_ISP_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(isp_opt_bench isp_opt_bench.cc)

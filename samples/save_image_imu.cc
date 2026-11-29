@@ -35,6 +35,7 @@
 #include "../src/usb/uvc/hdr_isp.h"
 #include "../src/usb/uvc/tic_toc.h"
 #include "../src/usb/uvc/thread_priority.h"
+#include "../src/lidar/livox_recorder.h"
 
 
 const double g = 9.7887;
@@ -153,6 +154,13 @@ int main(int argc, char *argv[]) {
       });
   cyperstereo::uvc::start_streaming(*cyperstereo_device, 0);
 
+  // A Livox lidar on the network is saved to ./lidar alongside cam*/imu/gnss.
+  cyperstereo::LivoxRecorder lidar;
+  cyperstereo::LivoxRecorder::Options lidar_options;
+  lidar_options.save = true;
+  lidar_options.gravity = g;
+  lidar.Start(lidar_options);
+
   // Persistent per-camera buffers, swapped with the framestream planes under
   // the lock (O(1), like capture_image_imu) so the USB poll thread is never
   // blocked while we copy pixels. The unused planes stay allocated but idle for
@@ -202,6 +210,7 @@ int main(int argc, char *argv[]) {
       imu_data = frame_info.framestream.imu;
       gnss_data = frame_info.framestream.gnss;
     }
+    lidar.NoteCameraTime(image_timestamp);
 
     std::vector<cv::Mat> images;
     images.push_back(left_image);
@@ -236,6 +245,7 @@ int main(int argc, char *argv[]) {
     }
   }
   cyperstereo::uvc::stop_streaming(*cyperstereo_device);
+  lidar.Stop();
   {
     std::lock_guard<std::mutex> lock(m_buf);
     capture_finished = true;
