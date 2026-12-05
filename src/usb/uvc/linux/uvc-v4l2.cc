@@ -115,6 +115,56 @@ static void sleep_for_milliseconds(unsigned int milliseconds) {
 // of this particular /dev/videoX node in device_caps. Older/vendor kernels may
 // not expose that flag (or even that struct member in their headers), so fall
 // back to the legacy capabilities field without changing the selected ABI.
+// FX3 producer ping-pong slip detector.
+//
+// The FX3 fills its GPIF sockets 0/1 alternately with CY_FX_UVC_BUF_FULL_SIZE
+// (28656) data bytes each, while the MANUAL_MANY_TO_ONE DMA channel drains them
+// strictly round-robin.  If one socket ever gains or loses a buffer relative to
+// the other, every pair of payloads in every later frame reaches the host in
+// swapped order.  On the dual-camera build a frame is 92 payloads (even), so
+// the swapped frames still have exactly the right length, a correct metadata
+// row and no V4L2 error flag -- every other check here passes them.
+//
+// A swapped payload breaks image continuity exactly at payload boundaries.
+// Pixels 2 rows apart (same Bayer phase, same lane) are compared across each
+// boundary and, as a reference, entirely inside the payload that follows it.
+// The window is capped so the reference pairs never leave that payload, which
+// keeps wide layouts (4 x AR0234: 7680-byte rows, 2 rows > half a payload)
+// covered.  Natural content cannot be discontinuous at most of the fixed
+// boundaries; measured on a captured torn frame: 74/91 vs 0/91 once restored.
+static bool frame_has_payload_order_slip(const uint8_t *frame, size_t len,
+                                         size_t row_bytes, size_t payload_bytes,
+                                         int *flagged_out, int *checked_out) {
+  const size_t step = 4;  // keeps one camera lane on 16- and 32-bit packing
+  const size_t dist = 2 * row_bytes;
+  int flagged = 0;
+  int checked = 0;
+  if (row_bytes == 0 || payload_bytes <= dist || len < 3 * payload_bytes)
+    return false;
+  size_t window = std::min(dist, payload_bytes - dist);
+  window -= window % step;
+  if (window < 16 * step)
+    return false;
+  for (size_t b = payload_bytes; b + dist + window <= len; b += payload_bytes) {
+    uint32_t seam = 0;
+    uint32_t inner = 0;
+    for (size_t j = 0; j < window; j += step) {
+      seam += static_cast<uint32_t>(std::abs(static_cast<int>(frame[b + j]) -
+                                             static_cast<int>(frame[b + j - dist])));
+      inner += static_cast<uint32_t>(std::abs(static_cast<int>(frame[b + dist + j]) -
+                                              static_cast<int>(frame[b + j])));
+    }
+    const uint32_t samples = static_cast<uint32_t>(window / step);
+    // seam_mean > 2 * inner_mean + 1.5 grey levels
+    if (2 * seam > 4 * inner + 3 * samples)
+      ++flagged;
+    ++checked;
+  }
+  if (flagged_out) *flagged_out = flagged;
+  if (checked_out) *checked_out = checked;
+  return checked >= 16 && flagged * 4 >= checked;
+}
+
 static uint32_t effective_device_caps(const v4l2_capability &cap) {
 #ifdef V4L2_CAP_DEVICE_CAPS
   if (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
@@ -235,6 +285,25 @@ struct device {
   // skip the frame instead of parsing stale metadata.
   uint32_t full_frame_bytes = 0;   // steady-state bytesused of a good frame
   uint64_t bad_frame_count = 0;
+
+  // Full-length frames whose FX3 payloads arrive pair-swapped (see
+  // frame_has_payload_order_slip).  The device stays in that state until its
+  // pipe is re-armed, so such frames are dropped and, once confirmed on
+  // consecutive frames, the stream is restarted (STREAMOFF -> CLEAR_FEATURE ->
+  // FX3 ApplnStop, STREAMON -> ApplnStart re-arms DMA + GPIF at socket 0).
+  // CYPERSTEREO_UVC_SLIP_DETECT=0 disables it; CYPERSTEREO_UVC_SLIP_PAYLOAD
+  // overrides the FX3 payload data size (default 28656).
+  const bool slip_detect_enabled = [] {
+    const char *v = std::getenv("CYPERSTEREO_UVC_SLIP_DETECT");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  const size_t slip_payload_bytes = [] {
+    const char *v = std::getenv("CYPERSTEREO_UVC_SLIP_PAYLOAD");
+    const long n = v == nullptr ? 0 : std::atol(v);
+    return n > 0 ? static_cast<size_t>(n) : static_cast<size_t>(28656);
+  }();
+  int slip_consecutive = 0;
+  uint64_t slip_frame_count = 0;
 
   // Bad-frame STORM detector.  A single link error normally costs one short
   // frame.  But a link error can also knock the FX3's GPIF/DMA out of
@@ -1371,6 +1440,38 @@ struct device {
         }
         if (buf.bytesused > full_frame_bytes)
           full_frame_bytes = buf.bytesused;
+
+        if (slip_detect_enabled && buf.bytesused == full_frame_bytes &&
+            buf.index < buffers.size()) {
+          int flagged = 0;
+          int checked = 0;
+          if (frame_has_payload_order_slip(
+                  static_cast<const uint8_t *>(buffers[buf.index].start),
+                  buf.bytesused, static_cast<size_t>(width) * 2,
+                  slip_payload_bytes, &flagged, &checked)) {
+            ++slip_frame_count;
+            ++slip_consecutive;
+            if (slip_consecutive <= 3 || slip_frame_count % 100 == 0) {
+              std::cout << "[v4l2] PAYLOAD ORDER SLIP: " << flagged << "/"
+                        << checked << " payload boundaries discontinuous, "
+                        << "frame dropped  seq=" << buf.sequence
+                        << "  total_slip=" << slip_frame_count << std::endl;
+            }
+            if (xioctl(fd, VIDIOC_QBUF, &buf) < 0)
+              std::cout << "VIDIOC_QBUF (slip-frame requeue)" << std::endl;
+            no_data_count = 0;
+            if (slip_consecutive >= 2) {
+              std::cout << "[v4l2] FX3 producer sockets out of step on "
+                        << slip_consecutive
+                        << " consecutive frames -> restarting stream"
+                        << std::endl;
+              slip_consecutive = 0;
+              restart_stream();
+            }
+            return;
+          }
+          slip_consecutive = 0;
+        }
 
         // Aggregated summary of log-suppressed bad frames.  Only emit once a
         // few have accumulated (single suppressed frames between the good
