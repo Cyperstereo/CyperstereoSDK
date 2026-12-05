@@ -540,9 +540,11 @@ static int run(int argc, char *argv[]) {
             << (serial_num.empty() ? "(none)" : serial_num) << "  "
           << profile.frame_width << "x" << profile.frame_height << "@"
           << profile.fps << "  cameras: "
-          << cyperstereo::CameraModeImageCount(six_image, num_cameras);
+          << cyperstereo::CameraModeImageCount(six_image, process_cameras);
   if (process_cameras == 1 && num_cameras > 1)
     std::cout << "  process: C1 only (S1 color SKU)";
+  else if (process_cameras == 3 && num_cameras > 3)
+    std::cout << "  show: C1/C2/C4";
   std::cout << std::endl;
   {
     cyperstereo::CameraFrameRateInfo rate;
@@ -765,10 +767,10 @@ static int run(int argc, char *argv[]) {
       cv::swap(frame_info.framestream.left_image, left_image);
       if (process_cameras >= 2)
         cv::swap(frame_info.framestream.right_image, right_image);
-      if (process_cameras >= 4) {
+      if (process_cameras >= 3)
         cv::swap(frame_info.framestream.left_front_image, left_front_image);
+      if (process_cameras >= 4)
         cv::swap(frame_info.framestream.right_front_image, right_front_image);
-      }
       if (is_smartsens) {
         for (int i = 0; i < process_cameras; ++i) {
           exposure_time[i] = frame_info.framestream.exposure_time[i];
@@ -968,6 +970,16 @@ static int run(int argc, char *argv[]) {
              image3_bayer, fpga_bayer_nr[2], raw_telemetry.RegionForPlane(2)},
             {right_front_image, right_front_color, "cam4", isp_camera_gain[3],
              image4_bayer, fpga_bayer_nr[3], raw_telemetry.RegionForPlane(3)},
+        });
+      } else if (process_cameras == 3) {
+        // A3: C1, C2 and the DQ[23:16] camera (C4), shown as image1..3.
+        isp.ApplyParallel({
+            {left_image, left_color, "cam1", isp_camera_gain[0], image1_bayer,
+             fpga_bayer_nr[0], raw_telemetry.RegionForPlane(0)},
+            {right_image, right_color, "cam2", isp_camera_gain[1],
+             image2_bayer, fpga_bayer_nr[1], raw_telemetry.RegionForPlane(1)},
+            {left_front_image, left_front_color, "cam3", isp_camera_gain[2],
+             image3_bayer, fpga_bayer_nr[2], raw_telemetry.RegionForPlane(2)},
         });
       } else {
         // S2 exposes only the C1/C2 Bayer planes.

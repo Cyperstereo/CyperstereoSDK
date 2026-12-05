@@ -141,9 +141,11 @@ int main(int argc, char *argv[]) {
             << (serial_num.empty() ? "(none)" : serial_num) << "  "
             << profile.frame_width << "x" << profile.frame_height << "@"
             << profile.fps << "  cameras: "
-            << cyperstereo::CameraModeImageCount(g_six_image, num_cameras);
+            << cyperstereo::CameraModeImageCount(g_six_image, process_cameras);
   if (process_cameras == 1 && num_cameras > 1)
     std::cout << "  process: C1 only (S1 color SKU)";
+  else if (process_cameras == 3 && num_cameras > 3)
+    std::cout << "  show: C1/C2/C4";
   std::cout << std::endl;
   const bool is_bayer = cyperstereo::IsSmartSensProfile(profile);
   cyperstereo::uvc::set_device_mode(
@@ -172,8 +174,17 @@ int main(int argc, char *argv[]) {
 
   std::signal(SIGINT, save_stop_handler);
   std::signal(SIGTERM, save_stop_handler);
+  // --seconds N: stop by itself after N seconds (same clean shutdown as Ctrl+C).
+  double record_seconds = 0;
+  for (int i = 1; i + 1 < argc; ++i)
+    if (std::string(argv[i]) == "--seconds") record_seconds = std::atof(argv[i + 1]);
+  const auto record_start = std::chrono::steady_clock::now();
   std::thread data_flow{DataFlow};
   while (!stop_requested) {
+    if (record_seconds > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - record_start).count() >=
+            record_seconds)
+      break;
     if (!WaitForCameraFrame(frame_info, [] { return !stop_requested; })) break;
 
     double image_timestamp = 0.0;
@@ -195,10 +206,10 @@ int main(int argc, char *argv[]) {
       cv::swap(frame_info.framestream.left_image, left_image);
       if (process_cameras >= 2)
         cv::swap(frame_info.framestream.right_image, right_image);
-      if (process_cameras >= 4) {
+      if (process_cameras >= 3)
         cv::swap(frame_info.framestream.left_front_image, left_front_image);
+      if (process_cameras >= 4)
         cv::swap(frame_info.framestream.right_front_image, right_front_image);
-      }
       if (is_bayer) {
         for (int i = 0; i < process_cameras; ++i) {
           camera_gain[i] = frame_info.framestream.isp_camera_gain[i];
@@ -216,10 +227,10 @@ int main(int argc, char *argv[]) {
     images.push_back(left_image);
     if (process_cameras >= 2)
       images.push_back(right_image);
-    if (process_cameras >= 4) {
+    if (process_cameras >= 3)
       images.push_back(left_front_image);
+    if (process_cameras >= 4)
       images.push_back(right_front_image);
-    }
     InputIMAGE(image_timestamp, hardware_version, software_version,
                camera_gain, c56_gain, fpga_bayer_nr, raw_telemetry, process_cameras,
                images);
@@ -228,10 +239,8 @@ int main(int argc, char *argv[]) {
     // input still being read by the ISP. Skipped frames retain their buffers.
     cv::swap(left_image, images[0]);
     if (process_cameras >= 2) cv::swap(right_image, images[1]);
-    if (process_cameras >= 4) {
-      cv::swap(left_front_image, images[2]);
-      cv::swap(right_front_image, images[3]);
-    }
+    if (process_cameras >= 3) cv::swap(left_front_image, images[2]);
+    if (process_cameras >= 4) cv::swap(right_front_image, images[3]);
     for (int i = 0; i < imu_data.imu_count; ++i) {
       InputIMU(imu_data.imu_timestamp[i], imu_data.gyro_x[i], imu_data.gyro_y[i],
                imu_data.gyro_z[i], imu_data.acc_x[i], imu_data.acc_y[i],
@@ -293,14 +302,16 @@ void InputIMAGE(const double timestamp, uint32_t hardware_version,
                  const RawTelemetrySnapshot &raw_telemetry,
                  int process_cameras,
                  std::vector<cv::Mat>& images) {
-    // Select exactly the same frames as the old consumer-side count%2/3
-    // policy, before allocating/copying RAW. IMU and GNSS are queued separately.
+    // SC136 / AR0234 are saved at the sensor frame rate, which is 30 Hz on
+    // the quad firmware. MT9V034 keeps the historical one-frame-in-three
+    // selection. The decision is made before copying RAW. IMU and GNSS are
+    // queued separately.
     const int n = process_cameras > 0 ? process_cameras : static_cast<int>(images.size());
     const bool one_ok = n >= 1 && !images.empty() && !images[0].empty();
     const bool two_ok = n >= 2 && images.size() >= 2 && one_ok && !images[1].empty();
     const bool bayer = IsSmartSensFamilyHardware(static_cast<int>(hardware_version));
     static uint64_t capture_count = 0;  // single capture-thread producer
-    const int interval = bayer && one_ok ? 2 : (two_ok ? 3 : 0);
+    const int interval = bayer && one_ok ? 1 : (two_ok ? 3 : 0);
     if (interval == 0 || capture_count++ % interval != 0) return;
     ImageRecord record{
         timestamp, hardware_version, software_version, camera_gain,
@@ -441,6 +452,8 @@ void DataFlow() {
             !imgs[1].empty() && !imgs[2].empty() && !imgs[3].empty();
         const bool two_ok =
             process_n >= 2 && n >= 2 && !imgs[0].empty() && !imgs[1].empty();
+        const bool three_ok =
+            process_n >= 3 && n >= 3 && two_ok && !imgs[2].empty();
         const bool one_ok = process_n >= 1 && n >= 1 && !imgs[0].empty();
         const bool is_bayer =
             IsSmartSensFamilyHardware(static_cast<int>(record.hardware_version));
@@ -490,7 +503,7 @@ void DataFlow() {
           {  // The producer has already selected the frame.
             cv::Mat left_image = imgs[0];
             cv::Mat right_image = two_ok ? imgs[1] : cv::Mat{};
-            cv::Mat left_front_image = four_ok ? imgs[2] : cv::Mat{};
+            cv::Mat left_front_image = three_ok ? imgs[2] : cv::Mat{};
             cv::Mat right_front_image = four_ok ? imgs[3] : cv::Mat{};
             
             // Run the selected ISP pipeline; fast-balanced is the default.
@@ -500,7 +513,7 @@ void DataFlow() {
             cv::Mat *colors[4] = {&left_color, &right_color,
                                  &left_front_color, &right_front_color};
             const int active =
-                half_res_lanes ? 2 : (four_ok ? 4 : (two_ok ? 2 : 1));
+                half_res_lanes ? 2 : (four_ok ? 4 : (three_ok ? 3 : (two_ok ? 2 : 1)));
             if (!half_res_lanes) {
               ApplyBayerCameraIsp(isp, raws, colors, active,
                   record.hardware_version, record.software_version,
@@ -560,6 +573,10 @@ void DataFlow() {
               });
               th[1] = std::thread([&] {
                 cv::imwrite("./cam4/" + image_name, right_front_color);
+              });
+            } else if (three_ok) {
+              th[0] = std::thread([&] {
+                cv::imwrite("./cam3/" + image_name, left_front_color);
               });
             }
             cv::imwrite("./cam1/" + image_name, left_color);

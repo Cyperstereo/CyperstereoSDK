@@ -166,10 +166,11 @@ int main(int argc, char *argv[]) {
            profile.name,
            serial_num.empty() ? "(none)" : serial_num.c_str(),
            profile.frame_width, profile.frame_height, profile.fps,
-           CameraModeImageCount(six_image, num_cameras),
+           CameraModeImageCount(six_image, process_cameras),
            (process_cameras == 1 && num_cameras > 1)
                ? "  process: C1 only (S1 color SKU)"
-               : "");
+               : (process_cameras == 3 && num_cameras > 3) ? "  show: C1/C2/C4"
+                                                           : "");
   ROS_INFO("ISP mode: %s", FastBalancedIspEnabled() ? "fast-balanced" : "quality-reference");
   cyperstereo::uvc::set_device_mode(
       *cyperstereo_device, profile.frame_width, profile.frame_height,
@@ -222,10 +223,10 @@ int main(int argc, char *argv[]) {
       cv::swap(frame_info.framestream.left_image, left_image);
       if (process_cameras >= 2)
         cv::swap(frame_info.framestream.right_image, right_image);
-      if (process_cameras >= 4) {
+      if (process_cameras >= 3)
         cv::swap(frame_info.framestream.left_front_image, left_front_image);
+      if (process_cameras >= 4)
         cv::swap(frame_info.framestream.right_front_image, right_front_image);
-      }
       if (is_bayer) {
         for (int i = 0; i < process_cameras; ++i) {
           camera_gain[i] = frame_info.framestream.isp_camera_gain[i];

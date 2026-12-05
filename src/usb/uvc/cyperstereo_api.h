@@ -372,6 +372,44 @@ static inline void DeinterleaveFourPlanes(
 #endif
 }
 
+// A3 AR0234: FX3 keeps the low 24 bits of the quad bus and packs them with
+// no padding. Byte order is the quad's first three lanes: C1, C2, C4.
+static inline void DeinterleaveThreePlanes(
+    const unsigned char *src, int src_stride,
+    unsigned char *p0, unsigned char *p1, unsigned char *p2,
+    int dst_stride, int width, int height) {
+#if defined(CYPERSTEREO_HAVE_NEON)
+  for (int row = 0; row < height; ++row) {
+    const unsigned char *s = src + static_cast<size_t>(row) * src_stride;
+    const size_t off = static_cast<size_t>(row) * dst_stride;
+    unsigned char *d0 = p0 + off;
+    unsigned char *d1 = p1 + off;
+    unsigned char *d2 = p2 + off;
+    int col = 0;
+    for (; col + 16 <= width; col += 16) {
+      const uint8x16x3_t v = vld3q_u8(s + 3 * col);
+      vst1q_u8(d0 + col, v.val[0]);
+      vst1q_u8(d1 + col, v.val[1]);
+      vst1q_u8(d2 + col, v.val[2]);
+    }
+    for (; col < width; ++col) {
+      const int si = 3 * col;
+      d0[col] = s[si];
+      d1[col] = s[si + 1];
+      d2[col] = s[si + 2];
+    }
+  }
+#else
+  const cv::Mat s3(height, width, CV_8UC3, const_cast<unsigned char *>(src),
+                   static_cast<size_t>(src_stride));
+  cv::Mat outs[3] = {
+      cv::Mat(height, width, CV_8U, p0, static_cast<size_t>(dst_stride)),
+      cv::Mat(height, width, CV_8U, p1, static_cast<size_t>(dst_stride)),
+      cv::Mat(height, width, CV_8U, p2, static_cast<size_t>(dst_stride))};
+  cv::split(s3, outs);
+#endif
+}
+
 static inline void DeinterleaveTwoPlanes(
     const unsigned char *src, int src_stride,
     unsigned char *p0, unsigned char *p1,
@@ -405,9 +443,10 @@ static constexpr int kFx3FramePixels = kFx3FrameWidth * kFx3FrameHeight;
 static constexpr int kFx3HalfFrameWidth = kSmartSensCamWidth;
 static constexpr int kFx3HalfFramePixels = kFx3HalfFrameWidth * kFx3FrameHeight;
 
-// AR0234 quad: four 1920x1080 RAW8 planes on the same four byte lanes, so the
-// YUY2 transport is 3840x1080. Stereo (A2) keeps one byte lane per camera,
-// so its YUY2 transport is 1920x1080.
+// AR0234 quad and triple (A3): four 1920x1080 RAW8 planes on the same four
+// byte lanes, so the YUY2 transport is 3840x1080. A3 shows C1/C2/C4 and
+// drops C3. Stereo (A2) keeps one byte lane per camera, so its YUY2
+// transport is 1920x1080.
 static constexpr int kAr0234CamWidth = 1920;
 static constexpr int kAr0234FrameWidth = kAr0234CamWidth * 2;
 static constexpr int kAr0234FrameWidthStereo = kAr0234CamWidth;
@@ -704,6 +743,15 @@ static constexpr CameraProfile kProfileAr0234Stereo{
     kAr0234CamWidth, kAr0234FrameHeight - 1,
     kSmartSensLegacyImuSamplesPerFrame, 72};
 
+// A3 triple AR0234: same YUY2 3840x1080 four-lane transport as the quad.
+// num_cameras stays 4 so C1/C2/C4/C3 are all split out. Consumers show only
+// C1/C2/C4. Column 0 (03 / 05) is latched from the first frame and does not
+// change this lane layout.
+static constexpr CameraProfile kProfileAr0234Triple{
+    "AR0234(triple/A3)", kAr0234HardwareVersion, kAr0234SoftwareVersion7,
+    kAr0234FrameWidth, kAr0234FrameHeight, kFx3FrameFps, 4, kAr0234CamWidth,
+    kAr0234FrameHeight - 1, kSmartSensLegacyImuSamplesPerFrame, 72};
+
 // A6 six-image AR0234: same 3840x1080 transport as the quad. Column 0
 // (03 default board / 05 V1.6) is latched from the first frame.
 static constexpr CameraProfile kProfileAr0234Six{
@@ -762,11 +810,13 @@ inline const CameraProfile &SelectSmartSensBySerial(
   return kProfileSmartSensQuad;
 }
 
-// A0 = quad, A2 = stereo, A6 = six-image; other A serials fall back to quad.
-// Column 0 (03 / 05) only names the board; the serial decides the lane layout.
+// A0 = quad, A2 = stereo, A3 = triple (quad 3840x1080 read, show C1/C2/C4),
+// A6 = six-image; other A serials fall back to quad. Column 0 (03 / 05) only
+// names the board; the serial decides how many images are shown.
 inline const CameraProfile &SelectAr0234BySerial(const std::string &serial_num) {
   const int camera_count = Ar0234CameraCountFromSerial(serial_num);
   if (camera_count == 6) return kProfileAr0234Six;
+  if (camera_count == 3) return kProfileAr0234Triple;
   if (camera_count == 2) return kProfileAr0234Stereo;
   return kProfileAr0234Quad;
 }
@@ -1045,13 +1095,14 @@ struct FrameInfo {
     profile = p;
     framestream.left_image.create(p.frame_height, p.cam_width, CV_8U);
     framestream.right_image.create(p.frame_height, p.cam_width, CV_8U);
-    if (p.num_cameras >= 4) {
+    if (p.num_cameras >= 3)
       framestream.left_front_image.create(p.frame_height, p.cam_width, CV_8U);
-      framestream.right_front_image.create(p.frame_height, p.cam_width, CV_8U);
-    } else {
+    else
       framestream.left_front_image.release();
+    if (p.num_cameras >= 4)
+      framestream.right_front_image.create(p.frame_height, p.cam_width, CV_8U);
+    else
       framestream.right_front_image.release();
-    }
   }
 
   FrameInfo() { Init(kProfileM60); }
@@ -14462,7 +14513,7 @@ inline void RecycleFramePlanes(FrameInfo &frame_info) {
   const CameraProfile &prof = frame_info.profile;
   cv::Mat *const planes[4] = {&fs.left_image, &fs.right_image,
                               &fs.left_front_image, &fs.right_front_image};
-  const int count = prof.num_cameras >= 4 ? 4 : 2;
+  const int count = prof.num_cameras >= 4 ? 4 : (prof.num_cameras == 3 ? 3 : 2);
   const auto referenced = [](const cv::Mat &m) {
     return m.u != nullptr && CV_XADD(&m.u->refcount, 0) > 1;
   };
@@ -14535,6 +14586,16 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               fs.right_image.ptr<unsigned char>(0, 0),
               fs.left_front_image.ptr<unsigned char>(0, 0),
               fs.right_front_image.ptr<unsigned char>(0, 0),
+              static_cast<int>(fs.left_image.step),
+              prof.cam_width, prof.frame_height);
+          lo_plane = &fs.left_image;
+          hi_plane = &fs.right_image;
+        } else if (prof.num_cameras == 3) {
+          DeinterleaveThreePlanes(
+              img.ptr<unsigned char>(0, 0), static_cast<int>(img.step),
+              fs.left_image.ptr<unsigned char>(0, 0),
+              fs.right_image.ptr<unsigned char>(0, 0),
+              fs.left_front_image.ptr<unsigned char>(0, 0),
               static_cast<int>(fs.left_image.step),
               prof.cam_width, prof.frame_height);
           lo_plane = &fs.left_image;
@@ -14614,7 +14675,13 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               const int serial_cameras = (std::max)(
                   SmartSensCameraCountFromSerial(fs.serial_num),
                   Ar0234CameraCountFromSerial(fs.serial_num));
-              const bool lane_sku = serial_cameras != 1 && serial_cameras != 2;
+              // A3 keeps the triple name. Column 0 only names the board; the
+              // serial already limits the display to C1/C2/C4.
+              const bool triple =
+                  serial_cameras == 3 ||
+                  frame_info.profile.name == kProfileAr0234Triple.name;
+              const bool lane_sku =
+                  !triple && serial_cameras != 1 && serial_cameras != 2;
               if (lane_sku &&
                   (hardware_changed ||
                    frame_info.profile.name == kProfileSmartSensSix.name ||
@@ -14623,9 +14690,11 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                   frame_info.profile.name = mode;
               }
               std::cout << "[api] SmartSens firmware from metadata: "
-                        << ver0 << "/" << ver1;
-              if (const char *mode = CameraModeName(ver0, six_image))
-                std::cout << " " << mode;
+                        << ver0 << "/" << ver1 << " ";
+              if (triple)
+                std::cout << frame_info.profile.name;
+              else if (const char *mode = CameraModeName(ver0, six_image))
+                std::cout << mode;
               std::cout << std::endl;
             }
             frame_info.profile.imu_samples_per_frame =
@@ -14735,6 +14804,12 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             fs.frame_rate = FrameRateFromMarker(meta_u(kFrameRateMarkerCol));
             if (fs.frame_rate != 0)
               imu_ext_slots = ImuExtSlotsFromInfo(meta_u(kImuExtInfoCol));
+          } else if (!IsSmartSensProfile(prof) &&
+                     prof.imu_samples_per_frame == kMt9LegacyImuSamplesPerFrame &&
+                     lo_plane->cols >= kImuExtEndCol) {
+            fs.frame_rate = Mt9FrameRateFromMarkers(
+                meta_u(kFrameRateMarkerCol), meta_u(kImuExtInfoCol),
+                &imu_ext_slots);
           }
           // A rate switch spans one period of the slower rate.
           const int gap_frame_rate =
@@ -14750,9 +14825,14 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           }
           const double exposure_line_time_sec =
               SmartSensLineTimeSec(smartsens_layout, ver0, fs.frame_rate);
+          // Legacy slots are contiguous from column 5 (7 SmartSens, 13 for
+          // SmartSens software 05/08, 4 MT9V034); extension slots follow at
+          // column 162.
+          const int imu_legacy_slots = prof.imu_samples_per_frame;
           const int imu_slots =
-              prof.imu_samples_per_frame +
-              (prof.imu_samples_per_frame == kSmartSensLegacyImuSamplesPerFrame
+              imu_legacy_slots +
+              (imu_legacy_slots == kSmartSensLegacyImuSamplesPerFrame ||
+                       imu_legacy_slots == kMt9LegacyImuSamplesPerFrame
                    ? imu_ext_slots
                    : 0);
           // Capture original telemetry after marker validation and before any
@@ -15005,7 +15085,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           rec.image_ts = fs.image_timestamp;
           rec.imu_n = imu_slots;
           for (int i = 0; i < imu_slots; ++i) {
-            const int base = ImuSlotBaseCol(i);
+            const int base = ImuSlotBaseCol(i, imu_legacy_slots);
             rec.imu_ms[i] = meta_u(base + 0);
             rec.imu_s[i] = meta_u(base + 1);
           }
@@ -15111,14 +15191,19 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           double prev_ts = -1.0;
           double prev_temp = frame_info.last_imu_temperature;
           for (int i = 0; i < imu_slots; ++i) {
-            const int base = ImuSlotBaseCol(i);
+            const int base = ImuSlotBaseCol(i, imu_legacy_slots);
             // Software 05 explicitly zero-fills an unused 13th slot and all
             // slots on an unprefilled startup frame; the extension slots are
-            // zero-filled after the last sample. Stop before timestamp /
-            // temperature heuristics can mistake an all-zero slot as valid.
-            if (IsSmartSensProfile(prof) &&
-                (smartsens_layout.zero_fills_unused_imu ||
-                 i >= kSmartSensLegacyImuSamplesPerFrame)) {
+            // zero-filled after the last sample, and MT9V034 bitstreams that
+            // report the rate zero-fill every slot after the last sample.
+            // Stop before timestamp / temperature heuristics can mistake an
+            // all-zero slot as valid.
+            const bool zero_slot_ends_run =
+                IsSmartSensProfile(prof)
+                    ? (smartsens_layout.zero_fills_unused_imu ||
+                       i >= kSmartSensLegacyImuSamplesPerFrame)
+                    : fs.frame_rate != 0;
+            if (zero_slot_ends_run) {
               bool all_zero = true;
               for (int word = 0; word < kImuWordsPerSample; ++word) {
                 if (meta_u(base + word) != 0) {
@@ -15340,6 +15425,15 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               fs.gnss.heading = gps_angle;
             }
           }
+        }
+
+        if (!IsSmartSensProfile(prof) &&
+            prof.imu_samples_per_frame == kMt9LegacyImuSamplesPerFrame) {
+          // frame_rate is non-zero only after the column-160/161 markers match.
+          // meta_u is out of scope here; the images still hold the original bytes.
+          // GNSS columns 48..70 are present on both M150 and M60.
+          RepairMt9MetadataRows(fs.left_image, prof.meta_row, fs.frame_rate != 0);
+          RepairMt9MetadataRows(fs.right_image, prof.meta_row, fs.frame_rate != 0);
         }
 
         {

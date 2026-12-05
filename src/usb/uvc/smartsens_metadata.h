@@ -33,27 +33,31 @@ inline bool IsSmartSensC1OnlySerial(const std::string &serial_number) {
   return SmartSensCameraCountFromSerial(serial_number) == 1;
 }
 
-// How many image planes a consumer should ISP / preview / save.
-// S1 still arrives on the S0/S2 lane layout; only C1 (image1/left) is used.
-inline int SmartSensProcessedCameraCount(const std::string &serial_number,
-                                         int profile_num_cameras) {
-  if (IsSmartSensC1OnlySerial(serial_number)) return 1;
-  return profile_num_cameras;
-}
-
 // AR0234 serials encode the SKU in character 1: A0xxxxx=quad,
-// A2xxxxx=stereo (C1/C2, 1920x1080), A6xxxxx=six-image. Quad and six-image
-// use the four-lane 3840x1080 transport; stereo uses the two-lane transport.
-// All three share metadata column 0 (03 default board, 05 V1.6). Return 0
-// for another family/SKU.
+// A2xxxxx=stereo (C1/C2, 1920x1080), A3xxxxx=triple (C1/C2/C4 shown),
+// A6xxxxx=six-image. Quad, triple and six-image use the four-lane
+// 3840x1080 transport; stereo uses the two-lane transport. A3 reads all
+// four lanes and shows only C1/C2/C4. All of them share metadata column 0
+// (03 default board, 05 V1.6). Return 0 for another family/SKU.
 inline int Ar0234CameraCountFromSerial(const std::string &serial_number) {
   if (serial_number.size() < 2 ||
       (serial_number[0] != 'A' && serial_number[0] != 'a'))
     return 0;
   if (serial_number[1] == '0') return 4;
   if (serial_number[1] == '2') return 2;
+  if (serial_number[1] == '3') return 3;
   if (serial_number[1] == '6') return 6;
   return 0;
+}
+
+// How many image planes a consumer should ISP / preview / save.
+// S1 still arrives on the S0/S2 lane layout; only C1 (image1/left) is used.
+// A3 arrives on the quad 3840x1080 layout; only C1/C2/C4 are shown.
+inline int SmartSensProcessedCameraCount(const std::string &serial_number,
+                                         int profile_num_cameras) {
+  if (IsSmartSensC1OnlySerial(serial_number)) return 1;
+  if (Ar0234CameraCountFromSerial(serial_number) == 3) return 3;
+  return profile_num_cameras;
 }
 
 // S6 / A6. The FPGA reports the same column 0 for quad and six-image, so the
@@ -234,22 +238,44 @@ inline int FrameRateFromMarker(int marker_word) {
              : 0;
 }
 
+// MT9V034 bitstreams with host-selectable rate use the same columns 160/161
+// with column 161 = {0x04, n}: their extension follows four legacy slots
+// (columns 5..40) and is used at 30 Hz and below.
+static constexpr int kMt9LegacyImuSamplesPerFrame = 4;
+
 // Extension IMU slot count from the column-161 word (0 when absent/invalid).
-inline int ImuExtSlotsFromInfo(int info_word) {
+// The high byte is the legacy slot count of the layout.
+inline int ImuExtSlotsFromInfo(int info_word,
+                               int legacy_slots = kImuExtInfoHigh) {
   const int n = info_word & 0xff;
-  return (info_word >> 8) == kImuExtInfoHigh && n <= kImuExtMaxSamplesPerFrame
+  return (info_word >> 8) == legacy_slots && n <= kImuExtMaxSamplesPerFrame
              ? n
              : 0;
 }
 
-// First metadata column of IMU slot i: slots 0..6 are the legacy columns
-// 5..67, slots 7.. the extension at column 162.
-inline int ImuSlotBaseCol(int slot) {
-  return slot < kSmartSensLegacyImuSamplesPerFrame
+// MT9V034 rate markers. The MT9 version marker is unchanged (old SDKs keep
+// working), so older bitstreams carry image pixels at columns 160/161: accept
+// only the exact pair the FPGA writes, extension on at 30 Hz and below.
+// Returns the rate (0 when absent) and sets *ext_slots.
+inline int Mt9FrameRateFromMarkers(int marker_word, int info_word,
+                                   int *ext_slots) {
+  *ext_slots = 0;
+  const int fps = FrameRateFromMarker(marker_word);
+  if (fps == 0) return 0;
+  const int expect_ext = fps <= 30 ? kImuExtMaxSamplesPerFrame : 0;
+  if (info_word != ((kMt9LegacyImuSamplesPerFrame << 8) | expect_ext)) return 0;
+  *ext_slots = expect_ext;
+  return fps;
+}
+
+// First metadata column of IMU slot i: slots below legacy_slots are the
+// legacy columns from 5 (5..67 for the seven SmartSens slots), later slots
+// the extension at column 162.
+inline int ImuSlotBaseCol(int slot,
+                          int legacy_slots = kSmartSensLegacyImuSamplesPerFrame) {
+  return slot < legacy_slots
              ? kMetaImuBaseCol + slot * kImuWordsPerSample
-             : kImuExtBaseCol +
-                   (slot - kSmartSensLegacyImuSamplesPerFrame) *
-                       kImuWordsPerSample;
+             : kImuExtBaseCol + (slot - legacy_slots) * kImuWordsPerSample;
 }
 
 // 1.5 frame periods.
