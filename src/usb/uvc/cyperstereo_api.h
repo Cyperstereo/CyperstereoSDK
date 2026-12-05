@@ -451,6 +451,13 @@ static constexpr int kAr0234CamWidth = 1920;
 static constexpr int kAr0234FrameWidth = kAr0234CamWidth * 2;
 static constexpr int kAr0234FrameWidthStereo = kAr0234CamWidth;
 static constexpr int kAr0234FrameHeight = 1080;
+// AR0234_1600X1200 bitstreams (FX3 UVC_AR0234_1600X1200): 1600x1200 planes,
+// YUY2 3200x1200 (quad/triple/six) or 1600x1200 (stereo). Column 0 is the
+// same 03/05, so only the advertised UVC size tells the two modes apart.
+static constexpr int kAr0234UxgaCamWidth = 1600;
+static constexpr int kAr0234UxgaFrameWidth = kAr0234UxgaCamWidth * 2;
+static constexpr int kAr0234UxgaFrameWidthStereo = kAr0234UxgaCamWidth;
+static constexpr int kAr0234UxgaFrameHeight = 1200;
 
 // Six-image half lanes (S6/A6 serials; see smartsens_metadata.h): split the
 // two full-width "third/fourth" planes into the four horizontally binned
@@ -672,6 +679,13 @@ static constexpr int kMt9FrameHeight = 480;
 static constexpr int kMt9FrameFps = 60;
 
 static constexpr double kImuGapThresholdSec = 0.007;
+// 800 Hz IMU bitstreams (EZ_CAMERA_LINKER_Params.v IMU_RATE_HZ): 1.25 ms
+// spacing in 0.1 ms stamps (alternately 1.2 / 1.3 ms), so one lost sample is
+// a 2.4..2.6 ms step. The rate is told from the mean in-frame spacing, with
+// hysteresis: below 2.5 ms selects 800 Hz, above 4 ms returns to 200 Hz.
+static constexpr double kImuGapThreshold800HzSec = 0.002;
+static constexpr double kImu800HzEnterPeriodSec = 0.0025;
+static constexpr double kImu800HzLeavePeriodSec = 0.004;
 
 // Dynamic IMU sample-count detection. Firmware 03/04/06 pack a variable number
 // of samples and can leave stale values in unused slots; firmware 05 reserves
@@ -759,6 +773,35 @@ static constexpr CameraProfile kProfileAr0234Six{
     kAr0234FrameWidth, kAr0234FrameHeight, kFx3FrameFps, 4, kAr0234CamWidth,
     kAr0234FrameHeight - 1, kSmartSensLegacyImuSamplesPerFrame, 72};
 
+static constexpr CameraProfile kProfileAr0234UxgaQuad{
+    "AR0234(quad/03 1600x1200)", kAr0234HardwareVersion,
+    kAr0234SoftwareVersion7, kAr0234UxgaFrameWidth, kAr0234UxgaFrameHeight,
+    kFx3FrameFps, 4, kAr0234UxgaCamWidth, kAr0234UxgaFrameHeight - 1,
+    kSmartSensLegacyImuSamplesPerFrame, 72};
+
+static constexpr CameraProfile kProfileAr0234UxgaStereo{
+    "AR0234(stereo/A2 1600x1200)", kAr0234HardwareVersion,
+    kAr0234SoftwareVersion7, kAr0234UxgaFrameWidthStereo,
+    kAr0234UxgaFrameHeight, kFx3FrameFps, 2, kAr0234UxgaCamWidth,
+    kAr0234UxgaFrameHeight - 1, kSmartSensLegacyImuSamplesPerFrame, 72};
+
+static constexpr CameraProfile kProfileAr0234UxgaTriple{
+    "AR0234(triple/A3 1600x1200)", kAr0234HardwareVersion,
+    kAr0234SoftwareVersion7, kAr0234UxgaFrameWidth, kAr0234UxgaFrameHeight,
+    kFx3FrameFps, 4, kAr0234UxgaCamWidth, kAr0234UxgaFrameHeight - 1,
+    kSmartSensLegacyImuSamplesPerFrame, 72};
+
+static constexpr CameraProfile kProfileAr0234UxgaSix{
+    "AR0234(six 1600x1200)", kAr0234HardwareVersion, kAr0234SoftwareVersion7,
+    kAr0234UxgaFrameWidth, kAr0234UxgaFrameHeight, kFx3FrameFps, 4,
+    kAr0234UxgaCamWidth, kAr0234UxgaFrameHeight - 1,
+    kSmartSensLegacyImuSamplesPerFrame, 72};
+
+inline bool IsAr0234UxgaProfile(const CameraProfile &profile) {
+  return IsAr0234FamilyHardware(profile.hardware_version) &&
+         profile.frame_height == kAr0234UxgaFrameHeight;
+}
+
 static constexpr CameraProfile kProfileM150{
     "MT9V034(M150)", 0, 2, kMt9FrameWidth, kMt9FrameHeight, kMt9FrameFps,
     2, kMt9FrameWidth, kMt9FrameHeight - 1, 4, 48};
@@ -794,6 +837,9 @@ inline const CameraProfile &SelectSmartSensBySerial(
   if (device &&
       uvc::has_frame_size(*device, kAr0234FrameWidth, kAr0234FrameHeight))
     return kProfileAr0234Quad;
+  if (device && uvc::has_frame_size(*device, kAr0234UxgaFrameWidth,
+                                    kAr0234UxgaFrameHeight))
+    return kProfileAr0234UxgaQuad;
   if (camera_count == 2) return kProfileSmartSensStereo;
   if (camera_count == 4) return kProfileSmartSensQuad;
 
@@ -812,9 +858,27 @@ inline const CameraProfile &SelectSmartSensBySerial(
 
 // A0 = quad, A2 = stereo, A3 = triple (quad 3840x1080 read, show C1/C2/C4),
 // A6 = six-image; other A serials fall back to quad. Column 0 (03 / 05) only
-// names the board; the serial decides how many images are shown.
-inline const CameraProfile &SelectAr0234BySerial(const std::string &serial_num) {
+// names the board; the serial decides how many images are shown. With a
+// device, a 1600x1200 bitstream is picked when the FX3 advertises only the
+// 1600x1200 transport (3200x1200, or 1600x1200 for A2).
+inline const CameraProfile &SelectAr0234BySerial(
+    const std::string &serial_num, const uvc::device *device = nullptr) {
   const int camera_count = Ar0234CameraCountFromSerial(serial_num);
+  if (device) {
+    const bool stereo = camera_count == 2;
+    const bool has_1080 = uvc::has_frame_size(
+        *device, stereo ? kAr0234FrameWidthStereo : kAr0234FrameWidth,
+        kAr0234FrameHeight);
+    const bool has_1200 = uvc::has_frame_size(
+        *device, stereo ? kAr0234UxgaFrameWidthStereo : kAr0234UxgaFrameWidth,
+        kAr0234UxgaFrameHeight);
+    if (has_1200 && !has_1080) {
+      if (camera_count == 6) return kProfileAr0234UxgaSix;
+      if (camera_count == 3) return kProfileAr0234UxgaTriple;
+      if (stereo) return kProfileAr0234UxgaStereo;
+      return kProfileAr0234UxgaQuad;
+    }
+  }
   if (camera_count == 6) return kProfileAr0234Six;
   if (camera_count == 3) return kProfileAr0234Triple;
   if (camera_count == 2) return kProfileAr0234Stereo;
@@ -845,7 +909,7 @@ inline const CameraProfile &SelectProfile(const std::string &serial_num,
     const char c = static_cast<char>(
         std::toupper(static_cast<unsigned char>(serial_num[0])));
     if (c == 'S') return SelectSmartSensBySerial(serial_num, &device);
-    if (c == 'A') return SelectAr0234BySerial(serial_num);
+    if (c == 'A') return SelectAr0234BySerial(serial_num, &device);
     if (c == 'C') return kProfileM150;
     if (c == 'M') return kProfileM60;
   }
@@ -860,6 +924,10 @@ inline const CameraProfile &SelectProfile(const std::string &serial_num,
       uvc::has_frame_size(device, kAr0234FrameWidth, kAr0234FrameHeight);
   const bool has_ar0234_stereo = uvc::has_frame_size(
       device, kAr0234FrameWidthStereo, kAr0234FrameHeight);
+  const bool has_ar0234_uxga = uvc::has_frame_size(
+      device, kAr0234UxgaFrameWidth, kAr0234UxgaFrameHeight);
+  const bool has_ar0234_uxga_stereo = uvc::has_frame_size(
+      device, kAr0234UxgaFrameWidthStereo, kAr0234UxgaFrameHeight);
 
   if (has_ar0234) {
     std::cout << "[api] no USB serial; UVC size " << kAr0234FrameWidth << "x"
@@ -872,6 +940,18 @@ inline const CameraProfile &SelectProfile(const std::string &serial_num,
               << kAr0234FrameWidthStereo << "x" << kAr0234FrameHeight << " -> "
               << kProfileAr0234Stereo.name << std::endl;
     return kProfileAr0234Stereo;
+  }
+  if (has_ar0234_uxga) {
+    std::cout << "[api] no USB serial; UVC size " << kAr0234UxgaFrameWidth
+              << "x" << kAr0234UxgaFrameHeight << " -> "
+              << kProfileAr0234UxgaQuad.name << std::endl;
+    return kProfileAr0234UxgaQuad;
+  }
+  if (has_ar0234_uxga_stereo) {
+    std::cout << "[api] no USB serial; UVC size "
+              << kAr0234UxgaFrameWidthStereo << "x" << kAr0234UxgaFrameHeight
+              << " -> " << kProfileAr0234UxgaStereo.name << std::endl;
+    return kProfileAr0234UxgaStereo;
   }
   if (has_stereo && !has_quad && !has_mt9) {
     std::cout << "[api] no USB serial; UVC size " << kFx3FrameWidthStereo
@@ -962,6 +1042,9 @@ struct FrameStreamData {
   // Frame rate reported by the metadata (10/15/20/30, SC136HGS also 60), 0
   // when the bitstream does not report it.
   int frame_rate{0};
+  // IMU sample rate (200 or 800 Hz) told from the sample spacing, 0 until a
+  // frame has carried at least three samples.
+  int imu_rate_hz{0};
 	double image_timestamp;   // exposure END, common to all sensors (seconds)
 
   // Per-display-plane AE telemetry, parsed from the SmartSens metadata row.
@@ -1058,6 +1141,7 @@ struct FrameInfo {
   // zero-filled slots are rejected explicitly. Sentinel < -900 means no ref.
   double last_imu_temperature{-1000.0};
   int reported_frame_rate{0};  // last metadata frame rate, for change logs
+  int imu_rate_hz{0};          // see FrameStreamData::imu_rate_hz
   // Anomaly replay ring: last kDiagRingLen frames of raw metadata.
   static constexpr int kDiagRingLen = 10;
   FrameDiagRec diag_ring[kDiagRingLen]{};
@@ -14677,23 +14761,27 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                   Ar0234CameraCountFromSerial(fs.serial_num));
               // A3 keeps the triple name. Column 0 only names the board; the
               // serial already limits the display to C1/C2/C4.
+              const bool uxga = IsAr0234UxgaProfile(frame_info.profile);
               const bool triple =
                   serial_cameras == 3 ||
-                  frame_info.profile.name == kProfileAr0234Triple.name;
+                  frame_info.profile.name == kProfileAr0234Triple.name ||
+                  frame_info.profile.name == kProfileAr0234UxgaTriple.name;
               const bool lane_sku =
                   !triple && serial_cameras != 1 && serial_cameras != 2;
               if (lane_sku &&
                   (hardware_changed ||
                    frame_info.profile.name == kProfileSmartSensSix.name ||
-                   frame_info.profile.name == kProfileAr0234Six.name)) {
-                if (const char *mode = CameraModeName(ver0, six_image))
+                   frame_info.profile.name == kProfileAr0234Six.name ||
+                   frame_info.profile.name == kProfileAr0234UxgaSix.name)) {
+                if (const char *mode = CameraModeName(ver0, six_image, uxga))
                   frame_info.profile.name = mode;
               }
               std::cout << "[api] SmartSens firmware from metadata: "
                         << ver0 << "/" << ver1 << " ";
               if (triple)
                 std::cout << frame_info.profile.name;
-              else if (const char *mode = CameraModeName(ver0, six_image))
+              else if (const char *mode =
+                           CameraModeName(ver0, six_image, uxga))
                 std::cout << mode;
               std::cout << std::endl;
             }
@@ -14956,16 +15044,20 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                 fs.camera_temperature_adc[p] = temperature.Adc();
                 fs.camera_temperature_calibration[p] = temperature.Calibration();
               }
+              const double ar0234_line_s = Ar0234LineTimeSec(prof.frame_height);
+              const int ar0234_cap_lines = IsAr0234UxgaProfile(prof)
+                                               ? kAr0234UxgaFixedExposureLines
+                                               : kAr0234FixedExposureLines;
               for (int p = 0; p < active_cameras; ++p) {
                 const int lines = meta_u(kAr0234AeExpBaseCol + p);
                 const double exposure_s =
                     (lines >= 2 && lines <= 4000)
-                        ? lines * kAr0234LineTimeSec
+                        ? lines * ar0234_line_s
                         : ((flash_us >= 100 && flash_us <= 20000)
                                ? flash_us * 1e-6
-                               : kAr0234FixedExposureLines * kAr0234LineTimeSec);
+                               : ar0234_cap_lines * ar0234_line_s);
                 fs.exposure_lines[p] = static_cast<uint16_t>(
-                    exposure_s / kAr0234LineTimeSec + 0.5);
+                    exposure_s / ar0234_line_s + 0.5);
                 fs.exposure_time[p] = exposure_s;
                 const int gain_raw = meta_u(kAr0234AeGainBaseCol + p);
                 fs.camera_gain[p] = Ar0234AnalogGainFromReadback(gain_raw);
@@ -15033,7 +15125,8 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               const bool lines_ok = lines >= 2 && lines <= 4000;
               fs.c56_exposure_lines[c] =
                   static_cast<uint16_t>(lines_ok ? lines : 0);
-              fs.c56_exposure_time[c] = lines_ok ? lines * kAr0234LineTimeSec : 0.0;
+              fs.c56_exposure_time[c] =
+                  lines_ok ? lines * Ar0234LineTimeSec(prof.frame_height) : 0.0;
               fs.c56_camera_gain[c] =
                   Ar0234AnalogGainFromReadback(meta_u(kSixCamC56GainCol + c));
               Ar0234Readback rb;
@@ -15274,16 +15367,38 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           if (valid_samples > 0) frame_info.last_imu_temperature = prev_temp;
           rec.imu_n = valid_samples;
 
+          if (valid_samples >= 3) {
+            const double period =
+                (fs.imu.imu_timestamp[valid_samples - 1] -
+                 fs.imu.imu_timestamp[0]) /
+                (valid_samples - 1);
+            int rate = frame_info.imu_rate_hz;
+            if (period < kImu800HzEnterPeriodSec)
+              rate = 800;
+            else if (rate != 200 && (rate == 0 || period > kImu800HzLeavePeriodSec))
+              rate = 200;
+            if (rate != frame_info.imu_rate_hz) {
+              std::cout << "[api] IMU rate " << rate << " Hz (mean spacing "
+                        << std::fixed << std::setprecision(3) << period * 1000.0
+                        << " ms)" << std::endl;
+              frame_info.imu_rate_hz = rate;
+            }
+          }
+          fs.imu_rate_hz = frame_info.imu_rate_hz;
+          const double imu_gap_threshold_sec = frame_info.imu_rate_hz == 800
+                                                   ? kImuGapThreshold800HzSec
+                                                   : kImuGapThresholdSec;
+
           for (int i = 0; i < fs.imu.imu_count; ++i) {
             const double ts = fs.imu.imu_timestamp[i];
             if (frame_info.last_imu_timestamp > 0.0) {
               const double imu_gap = ts - frame_info.last_imu_timestamp;
-              if (std::fabs(imu_gap) > kImuGapThresholdSec) {
+              if (std::fabs(imu_gap) > imu_gap_threshold_sec) {
                 anomaly = true;
                 ++frame_info.imu_drop_count;
                 std::cout << "[drop] imu gap=" << std::fixed
                           << std::setprecision(3) << imu_gap * 1000.0
-                          << " ms (threshold " << kImuGapThresholdSec * 1000.0
+                          << " ms (threshold " << imu_gap_threshold_sec * 1000.0
                           << " ms)  prev_ts=" << frame_info.last_imu_timestamp
                           << "  cur_ts=" << ts << "  sample_idx=" << i
                           << "  host_gap=" << frame_info.host_gap_ms << " ms"

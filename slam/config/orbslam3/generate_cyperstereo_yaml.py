@@ -130,6 +130,13 @@ def main():
         default="cyperstereo_sn_c72.generated.yaml",
         help="Output YAML path",
     )
+    parser.add_argument(
+        "--imu-rate",
+        type=int,
+        choices=(200, 800),
+        default=200,
+        help="Camera IMU rate in Hz, IMU_RATE_HZ of the FPGA bitstream (default: 200)",
+    )
     args = parser.parse_args()
 
     calib_text = Path(args.calib_txt).read_text(encoding="utf-8")
@@ -161,6 +168,7 @@ def main():
         "Camera2.k3": cam1["k3"],
         "Camera2.k4": cam1["k4"],
         "Camera.bf": bf,
+        "IMU.Frequency": args.imu_rate,
     }
     for k, v in scalar_map.items():
         yaml_text = replace_scalar(yaml_text, k, v)

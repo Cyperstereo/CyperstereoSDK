@@ -64,7 +64,7 @@ inline RawTelemetrySnapshot DecodeRawTelemetrySnapshot(
       columns >= kImuExtEndCol &&
       FrameRateFromMarker(word(kFrameRateMarkerCol)) != 0 &&
       (word(kImuExtInfoCol) >> 8) == kImuExtInfoHigh)
-    end = kImuExtEndCol;
+    end = ImuExtEndColForSlots(ImuExtSlotsFromInfo(word(kImuExtInfoCol)));
   // Fault/status bits inside an advertised extension do not make its bytes
   // into image pixels. Detect occupancy separately from telemetry validity.
   if (columns < end || end > static_cast<int>(result.words.size())) return result;
@@ -153,5 +153,6 @@ inline void WriteRawTelemetryCsv(std::ostream &out,
         << ',' << c << ',' << (w & 255) << ',' << (w >> 8) << ',' << w << '\n';
   }
 }
+
 }  // namespace cyperstereo
 #endif

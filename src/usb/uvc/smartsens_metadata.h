@@ -153,16 +153,24 @@ inline bool IsSc136FamilyHardware(int hardware_version) {
 }
 
 // Name of a column-0 marker plus the serial's quad/six choice. Null for
-// MT9V034 and any other marker.
-inline const char *CameraModeName(int hardware_version, bool six_image) {
+// MT9V034 and any other marker. ar0234_uxga: the 1600x1200 AR0234 bitstream
+// (same marker, told apart by the UVC frame size).
+inline const char *CameraModeName(int hardware_version, bool six_image,
+                                  bool ar0234_uxga = false) {
   switch (hardware_version) {
     case kSmartSensHardwareVersion:
       return six_image ? "SC136HGS(six/02)" : "SC136HGS(quad/02)";
     case kAr0234HardwareVersion:
+      if (ar0234_uxga)
+        return six_image ? "AR0234(six/03 1600x1200)"
+                         : "AR0234(quad/03 1600x1200)";
       return six_image ? "AR0234(six/03)" : "AR0234(quad/03)";
     case kSc136V16HardwareVersion:
       return six_image ? "SC136HGS(V1.6 six/04)" : "SC136HGS(V1.6 quad/04)";
     case kAr0234V16HardwareVersion:
+      if (ar0234_uxga)
+        return six_image ? "AR0234(V1.6 six/05 1600x1200)"
+                         : "AR0234(V1.6 quad/05 1600x1200)";
       return six_image ? "AR0234(V1.6 six/05)" : "AR0234(V1.6 quad/05)";
     default:
       return nullptr;
@@ -196,23 +204,32 @@ static constexpr int kSmartSensV5ImuSamplesPerFrame = 13;
 
 // SC136HGS 02/07, 04/07 and AR0234 03/07, 05/07 with host-selectable frame
 // rate (AR0234 sets FRAME_LENGTH_LINES per rate). Column 160 =
-// {0xF5, fps}; column 161 = {0x07, n}: n (0..24) extension IMU slots of nine
-// words follow the seven legacy slots at columns 162.. and continue the same
+// {0xF5, fps}; column 161 = {0x07, n}: n extension IMU slots of nine words
+// follow the seven legacy slots at columns 162.. and continue the same
 // sample sequence. The FPGA zero-fills the extension slots after the last
-// sample. At 30 Hz n is 0 and the frame is identical to the fixed-rate
-// firmware; older bitstreams have pixels at these columns, so trust them only
-// when both markers match.
+// sample. 200 Hz IMU bitstreams send n = 24 below 30 Hz and n = 0 at 30/60 Hz
+// (then the frame is identical to the fixed-rate firmware). 800 Hz IMU
+// bitstreams (EZ_CAMERA_LINKER_Params.v IMU_RATE_HZ) send n = 24 at 30/60 Hz
+// and n = 96 below 30 Hz and on slaves: up to 80 samples per 10 Hz frame.
+// Older bitstreams have pixels at these columns, so trust them only when
+// both markers match.
 static constexpr int kFrameRateMarkerCol = 160;
 static constexpr int kFrameRateMarkerHigh = 0xF5;
 static constexpr int kImuExtInfoCol = 161;
 static constexpr int kImuExtInfoHigh = kSmartSensLegacyImuSamplesPerFrame;
 static constexpr int kImuExtBaseCol = 162;
+// The 24-slot window: MT9V034 always uses it, and 200 Hz SmartSens
+// bitstreams never exceed it.
 static constexpr int kImuExtMaxSamplesPerFrame = 24;
 static constexpr int kImuExtEndCol =
     kImuExtBaseCol + kImuExtMaxSamplesPerFrame * kImuWordsPerSample;
+// SmartSens / AR0234 (legacy high byte 7) may advertise up to 96.
+static constexpr int kSmartSensImuExtMaxSamplesPerFrame = 96;
+static constexpr int kSmartSensImuExtEndCol =
+    kImuExtBaseCol + kSmartSensImuExtMaxSamplesPerFrame * kImuWordsPerSample;
 
 static constexpr int kImuMaxSamplesPerFrame =
-    kSmartSensLegacyImuSamplesPerFrame + kImuExtMaxSamplesPerFrame;
+    kSmartSensLegacyImuSamplesPerFrame + kSmartSensImuExtMaxSamplesPerFrame;
 static_assert(kImuMaxSamplesPerFrame >= kSmartSensV5ImuSamplesPerFrame,
               "IMU arrays must hold the 13-slot software-05 layout");
 
@@ -248,9 +265,20 @@ static constexpr int kMt9LegacyImuSamplesPerFrame = 4;
 inline int ImuExtSlotsFromInfo(int info_word,
                                int legacy_slots = kImuExtInfoHigh) {
   const int n = info_word & 0xff;
-  return (info_word >> 8) == legacy_slots && n <= kImuExtMaxSamplesPerFrame
-             ? n
-             : 0;
+  const int max_n = legacy_slots == kImuExtInfoHigh
+                        ? kSmartSensImuExtMaxSamplesPerFrame
+                        : kImuExtMaxSamplesPerFrame;
+  return (info_word >> 8) == legacy_slots && n <= max_n ? n : 0;
+}
+
+// Exclusive end column of the extension the FPGA writes when column 161
+// advertises ext_slots: the 24-slot window as before, longer when more slots
+// are advertised.
+inline int ImuExtEndColForSlots(int ext_slots) {
+  return kImuExtBaseCol +
+         (ext_slots > kImuExtMaxSamplesPerFrame ? ext_slots
+                                                : kImuExtMaxSamplesPerFrame) *
+             kImuWordsPerSample;
 }
 
 // MT9V034 rate markers. The MT9 version marker is unchanged (old SDKs keep
@@ -297,6 +325,14 @@ static constexpr double kSmartSens60HzLineTimeSec = 364.0 / 24300000.0;
 // AR0234 parallel row = 4 * LINE_LENGTH_PCK(612) PIXCLK at 85.714 MHz
 // (24 MHz EXTCLK, PLL 50/2, VCO 600 MHz, vt_pix_clk_div 7).
 static constexpr double kAr0234LineTimeSec = 2448.0 * 7.0 / 600000000.0;
+// AR0234_1600X1200 bitstreams: PIXCLK 90 MHz (PLL 150/8, VCO 450 MHz,
+// vt_pix_clk_div 5), row 27.2 us; exposure cap 735 rows (19.99 ms).
+static constexpr double kAr0234UxgaLineTimeSec = 2448.0 * 5.0 / 450000000.0;
+static constexpr int kAr0234UxgaFixedExposureLines = 735;
+
+inline double Ar0234LineTimeSec(int frame_height) {
+  return frame_height == 1200 ? kAr0234UxgaLineTimeSec : kAr0234LineTimeSec;
+}
 // AR0234 03/07 runs the sensor AE: exposure 2..700 rows (19.992 ms).
 // Sensor digital gain is 1x (R0x305E = 0x0080).  Columns 69..72 are each
 // camera's R0x3164 exposure and columns 73..76 its R0x312A gain, in host
@@ -441,7 +477,9 @@ inline double SmartSensLineTimeSec(const SmartSensMetadataLayout &layout,
              : layout.line_time_sec;
 }
 
-static constexpr int kSmartSensMaxMetadataCols = kImuExtEndCol;
+static constexpr int kSmartSensMaxMetadataCols = kSmartSensImuExtEndCol;
+static_assert(kSmartSensMaxMetadataCols <= 1280,
+              "the metadata row must fit the 1280-pixel SC136HGS plane");
 
 // AE marker column (ae_marker_col) = {0xAE, lo}. lo[3:0] = cam4/3/2/1 present.
 // lo[7:4] = per physical sensor C4/C3/C2/C1: the FPGA already applied the
