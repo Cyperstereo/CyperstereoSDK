@@ -154,5 +154,27 @@ inline void WriteRawTelemetryCsv(std::ostream &out,
   }
 }
 
+// MT9V034 is monochrome, so metadata columns are covered with the row above:
+// the same replacement the SC136 monochrome path uses. One row up, not two,
+// because there is no Bayer phase to keep. Only columns the FPGA overwrites
+// are replaced. Columns 41..47 and 71..159 stay image. GNSS columns 48..70
+// are written on both M150 and M60. Columns 160..377 are replaced only when
+// the rate markers match: a 60 Hz frame still writes that whole window
+// (markers, then zeros) instead of image pixels.
+inline void RepairMt9MetadataRows(cv::Mat &raw, int row, bool rate_markers) {
+  if (raw.empty() || raw.type() != CV_8UC1 || row < 1 || row >= raw.rows)
+    return;
+  auto span = [&](int first, int end) {
+    if (first < 0) first = 0;
+    if (end > raw.cols) end = raw.cols;
+    if (first >= end) return;
+    raw.row(row - 1).colRange(first, end)
+        .copyTo(raw.row(row).colRange(first, end));
+  };
+  span(0, kMetaImuBaseCol + kMt9LegacyImuSamplesPerFrame * kImuWordsPerSample);
+  span(48, 71);
+  if (rate_markers) span(kFrameRateMarkerCol, kImuExtEndCol);
+}
+
 }  // namespace cyperstereo
 #endif

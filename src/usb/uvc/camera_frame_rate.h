@@ -12,7 +12,8 @@
 #include "smartsens_metadata.h"
 #include "uvc.h"
 
-// Frame rate of SC136HGS bitstreams with a selectable rate. The rate is kept
+// Frame rate of SC136HGS, AR0234 and MT9V034 bitstreams with a selectable
+// rate (the supported mask says which rates). The rate is kept
 // in the camera's Flash parameter sector and applied by the FPGA at power-up,
 // so a stored rate takes effect after the camera is power-cycled.
 //
