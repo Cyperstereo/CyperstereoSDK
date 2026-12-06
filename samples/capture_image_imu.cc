@@ -52,8 +52,11 @@ extern "C" void stop_handler(int) {
   g_stop_requested = 1;
 }
 
-static bool WaitForStreamInterruptible(cyperstereo::FrameInfo &frame_info) {
-  std::unique_lock<std::mutex> lock(frame_info.mtx);
+// Keep the caller's lock held until it has taken the planes and metadata.
+// Clearing readiness before that snapshot lets the producer publish between
+// the wait and the swap, leaving a ready marker for an already-consumed frame.
+static bool WaitForStreamInterruptible(
+    cyperstereo::FrameInfo &frame_info, std::unique_lock<std::mutex> &lock) {
   const auto frame_ready = [&frame_info]() {
     return frame_info.frame != nullptr;
   };
@@ -71,7 +74,6 @@ static bool WaitForStreamInterruptible(cyperstereo::FrameInfo &frame_info) {
   }
   if (!frame_ready())
     return false;
-  frame_info.frame = nullptr;
   return true;
 }
 
@@ -507,7 +509,7 @@ static int run(int argc, char *argv[]) {
                  "fast-balanced ISP; quality-reference keeps BGR888"
               << std::endl;
   }
-#ifndef _WIN32
+#if defined(__linux__)
   // X11-only check; Windows has no DISPLAY variable and HighGUI works natively.
   if (show_preview && std::getenv("DISPLAY") == nullptr) {
     std::cout << "[gui] DISPLAY not set, disabling preview (use X forwarding "
@@ -733,7 +735,8 @@ static int run(int argc, char *argv[]) {
   std::ostringstream capture_log;
   
   while (!g_stop_requested) {
-    if (!WaitForStreamInterruptible(frame_info))
+    std::unique_lock<std::mutex> frame_lock(frame_info.mtx);
+    if (!WaitForStreamInterruptible(frame_info, frame_lock))
       break;
 
     int preview_key = -1;
@@ -758,7 +761,6 @@ static int run(int argc, char *argv[]) {
     cyperstereo::GNSSStreamData gnss_data{};
 
     {
-      std::lock_guard<std::mutex> lock(frame_info.mtx);
       image_timestamp = frame_info.framestream.image_timestamp;
       raw_telemetry = frame_info.framestream.raw_telemetry;
       hardware_version = frame_info.framestream.hardware_version;
@@ -793,7 +795,10 @@ static int run(int argc, char *argv[]) {
       }
       imu_data = frame_info.framestream.imu;
       gnss_data = frame_info.framestream.gnss;
+      frame_info.frame = nullptr;
     }
+    frame_lock.unlock();
+    frame_info.con.notify_all();
     lidar.NoteCameraTime(image_timestamp);
     if (is_smartsens) {
       const cv::Mat *raw_planes[4] = {

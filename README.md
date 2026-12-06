@@ -209,3 +209,128 @@ is given.
 ./capture_image_imu --output-yuv422  # UYVY422 instead of BGR888
 ./capture_image_imu --verbose        # log every frame (RK3588 defaults to once a second)
 ```
+
+# 7. macOS Compile and Run
+
+Apple Silicon has been validated with macOS 15.7.7, Apple Clang 17, OpenCV 5.1
+and libusb 1.0.30, including capture and preview with the camera running at
+60 Hz. This is the tested configuration, not a guarantee for every camera,
+USB connection or dependency version. Intel Macs have not been hardware-tested
+in this configuration.
+
+## Dependencies and build
+
+Run the following from the repository root. Install Apple's
+[Command Line Tools](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/)
+if Xcode or its tools are not already installed. With Homebrew installed, the
+dependencies are [CMake](https://formulae.brew.sh/formula/cmake),
+[OpenCV](https://formulae.brew.sh/formula/opencv),
+[libusb](https://formulae.brew.sh/formula/libusb) and
+[pkgconf](https://formulae.brew.sh/formula/pkgconf):
+
+```sh
+xcode-select --install  # skip if the developer tools are already installed
+brew install cmake opencv libusb pkgconf
+
+cmake -S samples -B samples/build-macos \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DTARGET_BOARD=apple-m1 \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix opencv)" \
+  -DLIBUSB_INCLUDE_DIR="$(brew --prefix libusb)/include/libusb-1.0" \
+  -DLIBUSB_LIBRARY="$(brew --prefix libusb)/lib/libusb-1.0.dylib"
+cmake --build samples/build-macos --parallel
+```
+
+`TARGET_BOARD=apple-m1` is ARM/Apple Silicon tuning; omit it on Intel Macs.
+Use dependencies of the same architecture as the build, without mixing arm64
+and x86_64/Rosetta packages. `CMAKE_POLICY_VERSION_MINIMUM=3.5` allows CMake 4
+to configure the older bundled CMake projects. The default
+`CYPERSTEREO_UVC_BACKEND=auto` selects `avfoundation` on macOS; it can also be
+selected explicitly with `-DCYPERSTEREO_UVC_BACKEND=avfoundation`.
+
+Alternatively, reuse an existing Conda prefix containing CMake, OpenCV and
+libusb. Replace the example path below with that environment's prefix (or use
+`$CONDA_PREFIX` after activating it):
+
+```sh
+CYPER_DEPS_PREFIX="/path/to/conda/env"
+"$CYPER_DEPS_PREFIX/bin/cmake" -S samples -B samples/build-macos-conda \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DTARGET_BOARD=apple-m1 \
+  -DCMAKE_PREFIX_PATH="$CYPER_DEPS_PREFIX" \
+  -DLIBUSB_INCLUDE_DIR="$CYPER_DEPS_PREFIX/include/libusb-1.0" \
+  -DLIBUSB_LIBRARY="$CYPER_DEPS_PREFIX/lib/libusb-1.0.dylib"
+"$CYPER_DEPS_PREFIX/bin/cmake" --build samples/build-macos-conda --parallel
+```
+
+## Preview and capture behavior
+
+Close other applications using the camera, connect it, and run:
+
+```sh
+./samples/build-macos/capture_image_imu --display
+# Bounded capture without preview; this still opens the camera:
+./samples/build-macos/capture_image_imu --no-display --frames 600
+```
+
+For the Conda build, use `samples/build-macos-conda` instead. Allow camera
+access for the launching Terminal/IDE/application when macOS asks. If denied,
+enable it in **System Settings > Privacy & Security > Camera**, then restart
+the launching application. Native macOS preview does not require `DISPLAY`,
+XQuartz or `sudo`.
+
+AVFoundation captures native YUY2 (`yuvs`) buffers. These carry the camera's
+interleaved raw image lanes, so transport-level color conversion must not be
+inserted before the SDK unpacks them. At startup the backend reads the active
+camera frame rate and matches the host rate when the device advertises that
+mode. This query does not write Flash; if it fails, the log reports the
+fallback host request.
+
+Do not use `--fps` as an ordinary host capture-rate option: on supported
+firmware it **writes the camera's Flash setting**, applied after a power cycle;
+`--fps default` clears that stored override. Normal preview needs no `--fps`.
+
+The macOS backend rejects known corrupt-frame patterns and invalid or
+nonmonotonic metadata, and by default restarts capture after three consecutive
+rejections. Late frames may also be discarded to keep preview responsive.
+These are mitigation and recovery measures: they lose frames and do not
+guarantee detection of all corruption or fix the underlying USB/OS/device
+cause. Logs distinguish `received`, `delivered`, `rejected`, `avf_dropped` and
+`restarts`; `observed_hz` measures callback arrivals, not guaranteed usable
+output throughput.
+
+## Tests
+
+The portable tests do not require OpenCV or camera access:
+
+```sh
+cmake -S tests -B tests/build -DCMAKE_BUILD_TYPE=Release
+cmake --build tests/build --parallel
+ctest --test-dir tests/build --output-on-failure
+```
+
+To also build the macOS-only AVFoundation verifier, enable the option below.
+CTest still runs only offline checks and never opens the camera:
+
+```sh
+cmake -S tests -B tests/build-macos \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCYPERSTEREO_TEST_AVFOUNDATION=ON \
+  -DLIBUSB_INCLUDE_DIR="$(brew --prefix libusb)/include/libusb-1.0" \
+  -DLIBUSB_LIBRARY="$(brew --prefix libusb)/lib/libusb-1.0.dylib"
+cmake --build tests/build-macos --parallel
+ctest --test-dir tests/build-macos --output-on-failure
+```
+
+With Conda, use its CMake and replace `$(brew --prefix libusb)` with
+`$CYPER_DEPS_PREFIX` in both libusb paths. Live tests must be requested
+explicitly, with no other capture process running. They currently target the
+2560x1024 SmartSens quad-camera stream, inject recovery events and exercise
+start/stop behavior; they do not change the camera's Flash frame-rate setting:
+
+```sh
+./tests/build-macos/macos_backend_test --live
+./tests/build-macos/macos_backend_test --live-stop-race
+```
