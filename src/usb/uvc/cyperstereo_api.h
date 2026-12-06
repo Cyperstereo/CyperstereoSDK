@@ -27,7 +27,8 @@
 #include <opencv2/highgui/highgui.hpp>
 #include <opencv2/imgproc/imgproc.hpp>
 #include <opencv2/core/hal/intrin.hpp>
-#if defined(CV_NEON) && CV_NEON && CV_VERSION_MAJOR >= 4
+#if defined(CV_NEON) && CV_NEON && CV_VERSION_MAJOR == 4 && \
+    CV_VERSION_MINOR < 11
 #include "opencv4_neon_ops.h"
 #endif
 #include "uvc.h"
@@ -1130,10 +1131,9 @@ struct FrameInfo {
   FrameStreamData framestream{};
   std::array<Sc136GainAlignment, 4> sc136_gain_alignment{};
   Sc136AecTrace sc136_aec_trace;
-  // Host-side (steady_clock) arrival time of the previous frame. Used to tell
-  // a REAL transport drop (host gap ~= camera-timestamp gap) apart from a
-  // camera/FPGA timestamp jump (host gap stays ~33ms while the embedded
-  // timestamp leaps).
+  // Host-side (steady_clock) entry time of the previous SDK frame callback.
+  // Backend frame rejection and callback scheduling affect this interval;
+  // comparing it with embedded timestamps cannot establish a USB/device fault.
   std::chrono::steady_clock::time_point last_arrival{};
   double host_gap_ms{-1.0};
   double last_imu_timestamp{0};
@@ -14958,6 +14958,12 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               ++frame_info.meta_bad_suppressed;
             }
 
+            // Deinterleaving above has already overwritten the published
+            // planes. Retire any older ready marker as well, otherwise a
+            // waiting consumer can receive these rejected pixels paired
+            // with metadata from the last valid frame.
+            frame_info.frame = nullptr;
+            frame_info.con.notify_all();
             if (continuation) continuation();
             return;
           }
@@ -15266,7 +15272,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
 
           auto print_diag_rec = [](const FrameDiagRec &r) {
             std::cout << "[ts-diag] seq=" << r.seq << std::fixed
-                      << std::setprecision(1) << "  host_gap=" << r.host_ms
+                      << std::setprecision(1) << "  sdk_callback_gap=" << r.host_ms
                       << "ms  img(h/s/sub)=" << r.img_hour << "/" << r.img_s
                       << "/" << r.img_ms << std::setprecision(4)
                       << "  img_ts=" << r.image_ts << "  imu(s/sub):";
@@ -15297,42 +15303,35 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                         << " ms (threshold " << image_gap_threshold * 1000.0
                         << " ms)  prev_ts=" << frame_info.last_image_timestamp
                         << "  cur_ts=" << fs.image_timestamp
-                        << "  host_gap=" << frame_info.host_gap_ms << " ms"
-                        << (image_gap < 0 ? "  [BACKWARD jump]" : "")
+                        << "  sdk_callback_gap=" << frame_info.host_gap_ms << " ms"
+                        << (image_gap < 0 ? "  [BACKWARD timestamp]" : "")
                         << std::endl;
               const uint64_t discarded =
                   frame_info.meta_bad_count - frame_info.meta_bad_at_last_good;
               if (image_gap < 0 && fs.image_timestamp < 60.0 &&
                   frame_info.last_image_timestamp > 120.0) {
-                // Timestamp restarted from near zero after running for
-                // minutes: the CAMERA rebooted (FPGA delay_reset cycled,
-                // which also hard-resets the FX3 via USB_RESET_N).  Seen as
-                // ENODEV + [fx3-stats] counters restarting in the same event.
-                std::cout << "[drop] note: timestamp restarted from ~0 -> "
-                             "camera HARDWARE REBOOT (FPGA reconfigured / "
-                             "power dip; FX3 reset by FPGA USB_RESET_N)"
+                // A near-zero value can come from a reset or an old/corrupt
+                // buffer tail; the timestamp alone does not prove a reboot.
+                std::cout << "[drop] note: image timestamp moved near zero; "
+                             "possible clock reset or stale/corrupt metadata"
                           << std::endl;
               } else if (discarded > 0) {
-                // Frames DID keep arriving but were corrupt (marker mismatch)
-                // and rejected -- a framing storm.  host_gap stays near the
-                // frame period, so without this check the case below would
-                // mislabel it a timestamp jump.
+                // These are rejections observed here. Frames filtered by a
+                // backend before SetStreamData are counted only by that backend.
                 std::cout << "[drop] note: gap spans " << discarded
-                          << " discarded corrupt frames (framing storm) -> "
-                             "REAL data loss, frames rejected not missing"
+                          << " frames rejected by SDK metadata validation; "
+                             "backend rejections are counted separately"
                           << std::endl;
               } else if (frame_info.host_gap_ms >= 0.0 &&
                   frame_info.host_gap_ms < std::fabs(image_gap) * 1000.0 * 0.5) {
-                // Camera-timestamp gap vs host arrival gap disagree by a lot
-                // -> frames kept flowing and only the embedded timestamp
-                // leapt.
-                std::cout << "[drop] note: frames arrived continuously "
-                             "(host_gap ~ frame period) -> camera/FPGA "
-                             "TIMESTAMP JUMP, not a real transport drop"
+                std::cout << "[drop] note: embedded timestamp gap exceeds "
+                             "SDK callback gap; possible stale/corrupt metadata, "
+                             "queued delivery or device timestamp discontinuity"
                           << std::endl;
               } else if (frame_info.host_gap_ms >= 0.0) {
-                std::cout << "[drop] note: host arrival gap matches -> REAL "
-                             "transport drop (USB/device stopped delivering)"
+                std::cout << "[drop] note: SDK callback gap is also elevated; "
+                             "upstream frame rejection, scheduling delay or "
+                             "transport/device interruption may contribute"
                           << std::endl;
               }
             }
@@ -15482,8 +15481,8 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                           << " ms (threshold " << imu_gap_threshold_sec * 1000.0
                           << " ms)  prev_ts=" << frame_info.last_imu_timestamp
                           << "  cur_ts=" << ts << "  sample_idx=" << i
-                          << "  host_gap=" << frame_info.host_gap_ms << " ms"
-                          << (imu_gap < 0 ? "  [BACKWARD jump]" : "")
+                          << "  sdk_callback_gap=" << frame_info.host_gap_ms << " ms"
+                          << (imu_gap < 0 ? "  [BACKWARD timestamp]" : "")
                           << std::endl;
               }
             }
@@ -15492,10 +15491,9 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
 
           // On any timestamp anomaly: replay the raw metadata of the frames
           // BEFORE it (from the ring) and keep dumping the frames AFTER it,
-          // so the log shows whether the jump is a single step between two
-          // adjacent IMU samples (real counter jump), a stretch of stale
-          // values that snaps back (FIFO/reset glitch in FPGA), or garbage
-          // fields (metadata corruption).
+          // so the log exposes single-step discontinuities, repeated values
+          // followed by recovery, or inconsistent fields. Identifying their
+          // cause requires backend/device evidence as well as timestamps.
           if (anomaly) {
             std::cout << "[ts-diag] ---- anomaly at seq=" << frame_info.frame_seq
                       << ", replaying last frames ----" << std::endl;

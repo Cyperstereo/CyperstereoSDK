@@ -198,3 +198,112 @@ RK3588 上由硬件 ISP 生成。`./capture_image_imu --output-yuv422` 改为输
 ./capture_image_imu --output-yuv422  # 输出 UYVY422 而不是 BGR888
 ./capture_image_imu --verbose        # 逐帧日志（RK3588 默认每秒一条）
 ```
+
+# 7. macOS 编译与运行
+
+已在 Apple Silicon 上使用 macOS 15.7.7、Apple Clang 17、OpenCV 5.1 和 libusb 1.0.30
+完成实测，包括相机以 60 Hz 运行时的采集与预览。这是已验证的配置，不代表对所有相机、USB
+连接或依赖版本的保证。此配置尚未在 Intel Mac 上完成硬件实测。
+
+## 依赖与编译
+
+以下命令均从仓库根目录执行。尚未安装 Xcode 或其开发工具时，先安装 Apple 的
+[Command Line Tools](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/)。
+已安装 Homebrew 时，可安装 [CMake](https://formulae.brew.sh/formula/cmake)、
+[OpenCV](https://formulae.brew.sh/formula/opencv)、[libusb](https://formulae.brew.sh/formula/libusb)
+和 [pkgconf](https://formulae.brew.sh/formula/pkgconf)：
+
+```sh
+xcode-select --install  # 已安装开发工具时跳过
+brew install cmake opencv libusb pkgconf
+
+cmake -S samples -B samples/build-macos \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DTARGET_BOARD=apple-m1 \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix opencv)" \
+  -DLIBUSB_INCLUDE_DIR="$(brew --prefix libusb)/include/libusb-1.0" \
+  -DLIBUSB_LIBRARY="$(brew --prefix libusb)/lib/libusb-1.0.dylib"
+cmake --build samples/build-macos --parallel
+```
+
+`TARGET_BOARD=apple-m1` 仅用于 ARM/Apple Silicon 调优，Intel Mac 请省略。依赖与编译目标
+必须采用同一架构，不要混用 arm64 和 x86_64/Rosetta 软件包。
+`CMAKE_POLICY_VERSION_MINIMUM=3.5` 用于让 CMake 4 兼容仓库内较旧的 CMake 工程。
+默认的 `CYPERSTEREO_UVC_BACKEND=auto` 在 macOS 上自动选择 `avfoundation`，也可以显式传入
+`-DCYPERSTEREO_UVC_BACKEND=avfoundation`。
+
+也可复用已有的、包含 CMake、OpenCV 和 libusb 的 Conda 环境。将下方示例路径替换为该环境
+的 prefix（或者激活环境后使用 `$CONDA_PREFIX`）：
+
+```sh
+CYPER_DEPS_PREFIX="/path/to/conda/env"
+"$CYPER_DEPS_PREFIX/bin/cmake" -S samples -B samples/build-macos-conda \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DTARGET_BOARD=apple-m1 \
+  -DCMAKE_PREFIX_PATH="$CYPER_DEPS_PREFIX" \
+  -DLIBUSB_INCLUDE_DIR="$CYPER_DEPS_PREFIX/include/libusb-1.0" \
+  -DLIBUSB_LIBRARY="$CYPER_DEPS_PREFIX/lib/libusb-1.0.dylib"
+"$CYPER_DEPS_PREFIX/bin/cmake" --build samples/build-macos-conda --parallel
+```
+
+## 预览与采集行为
+
+关闭其他占用相机的程序，连接相机后运行：
+
+```sh
+./samples/build-macos/capture_image_imu --display
+# 不显示预览的有限帧数采集，仍然会打开相机：
+./samples/build-macos/capture_image_imu --no-display --frames 600
+```
+
+Conda 构建请改用 `samples/build-macos-conda`。macOS 弹出提示时，允许启动程序的
+终端/IDE/应用访问相机。如果此前拒绝过，请在**系统设置 > 隐私与安全性 > 相机**中打开权限，
+然后重新启动该终端/IDE/应用。macOS 原生预览无需设置 `DISPLAY`，也不需要 XQuartz 或 `sudo`。
+
+AVFoundation 获取原生 YUY2（`yuvs`）缓冲区。其中承载的是相机交织的原始图像通道，不能在
+SDK 解包之前插入传输层颜色转换。启动时后端只读查询相机当前生效的帧率，在设备声明支持该
+模式时同步主机帧率。此查询不写 Flash；查询失败时，日志会说明回退使用的主机请求值。
+
+不要把 `--fps` 当作普通的主机采集帧率参数：在支持的固件上，它会**写入相机 Flash 设置**，
+相机断电重启后生效；`--fps default` 会清除已保存的覆盖值。正常预览不需要传入 `--fps`。
+
+macOS 后端会过滤已知坏帧模式以及无效或非单调的元数据，默认在连续三帧被拒绝后重启采集。
+为保持预览及时，也可能丢弃迟到帧。这些是过滤与恢复措施，会丢帧，既不保证识别所有损坏，
+也不代表已经根治底层 USB、系统或设备问题。日志分别统计 `received`、`delivered`、
+`rejected`、`avf_dropped` 和 `restarts`；`observed_hz` 是回调到达频率，不保证等于可用
+图像的输出吞吐率。
+
+## 测试
+
+可移植测试不依赖 OpenCV，也不访问相机：
+
+```sh
+cmake -S tests -B tests/build -DCMAKE_BUILD_TYPE=Release
+cmake --build tests/build --parallel
+ctest --test-dir tests/build --output-on-failure
+```
+
+如需同时编译仅支持 macOS 的 AVFoundation 验证程序，启用以下选项。
+CTest 仍然只执行离线检查，不会打开相机：
+
+```sh
+cmake -S tests -B tests/build-macos \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCYPERSTEREO_TEST_AVFOUNDATION=ON \
+  -DLIBUSB_INCLUDE_DIR="$(brew --prefix libusb)/include/libusb-1.0" \
+  -DLIBUSB_LIBRARY="$(brew --prefix libusb)/lib/libusb-1.0.dylib"
+cmake --build tests/build-macos --parallel
+ctest --test-dir tests/build-macos --output-on-failure
+```
+
+使用 Conda 时，改用其 CMake，并将两处 libusb 路径中的 `$(brew --prefix libusb)` 替换为
+`$CYPER_DEPS_PREFIX`。实机测试需要显式运行，并确保没有其他采集进程占用相机。目前它们针对
+2560x1024 的 SmartSens 四目数据流，通过注入恢复事件检查恢复与启停行为，不会修改相机
+Flash 中的帧率设置：
+
+```sh
+./tests/build-macos/macos_backend_test --live
+./tests/build-macos/macos_backend_test --live-stop-race
+```

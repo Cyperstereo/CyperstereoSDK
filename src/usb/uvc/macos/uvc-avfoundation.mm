@@ -13,6 +13,8 @@
 #include <IOKit/IOKitLib.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -21,16 +23,19 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../libusb/uvc_libusb_common.h"
 #include "../uvc.h"
+#include "../camera_frame_rate.h"
+#include "frame_integrity.h"
 
 namespace cyperstereo {
 namespace uvc {
 struct device;
 void HandleSampleBuffer(device *owner, CMSampleBufferRef sample);
-void HandleDroppedSample(device *owner);
+void HandleDroppedSample(device *owner, CMSampleBufferRef sample);
 }  // namespace uvc
 }  // namespace cyperstereo
 
@@ -48,7 +53,7 @@ void HandleDroppedSample(device *owner);
 - (void)captureOutput:(AVCaptureOutput *)output
       didDropSampleBuffer:(CMSampleBufferRef)sampleBuffer
            fromConnection:(AVCaptureConnection *)connection {
-  if (self.owner) cyperstereo::uvc::HandleDroppedSample(self.owner);
+  if (self.owner) cyperstereo::uvc::HandleDroppedSample(self.owner, sampleBuffer);
 }
 @end
 
@@ -74,14 +79,38 @@ bool ParseModelId(NSString *model, int *vid, int *pid) {
   return true;
 }
 
-// UVC uniqueID is "0x" + locationID (8 hex digits) + VID (4) + PID (4).
+// UVC uniqueID is "0x" + locationID + VID (4 hex digits) + PID (4).
+// Apple omits leading zeroes in locationID (e.g. 0x24000004b400f9).
 uint32_t ParseLocationId(NSString *unique_id) {
   std::string s = ToStd(unique_id);
-  if (s.rfind("0x", 0) == 0) s = s.substr(2);
-  if (s.size() < 16) return 0;
+  if (s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0) s = s.substr(2);
+  if (s.size() <= 8 || s.size() > 16 ||
+      s.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+    return 0;
   return static_cast<uint32_t>(
       std::strtoul(s.substr(0, s.size() - 8).c_str(), nullptr, 16));
 }
+
+int EnvInt(const char *name, int fallback, int low, int high) {
+  const char *value = std::getenv(name);
+  if (!value || !*value) return fallback;
+  char *end = nullptr;
+  const long n = std::strtol(value, &end, 10);
+  return end != value && *end == '\0' && n >= low && n <= high
+             ? static_cast<int>(n) : fallback;
+}
+
+// Every path, including a throwing SDK callback, must release the source.
+struct PixelBufferReadLock {
+  CVPixelBufferRef image;
+  bool locked;
+  explicit PixelBufferReadLock(CVPixelBufferRef image) : image(image),
+      locked(CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) ==
+             kCVReturnSuccess) {}
+  ~PixelBufferReadLock() {
+    if (locked) CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+  }
+};
 
 std::string CfString(CFTypeRef value) {
   if (!value || CFGetTypeID(value) != CFStringGetTypeID()) return std::string();
@@ -235,7 +264,22 @@ struct device {
 
   std::atomic<uint64_t> frames{0};
   std::atomic<uint64_t> dropped{0};
+  std::atomic<uint64_t> delivered{0};
+  std::atomic<uint64_t> rejected{0};
+  std::atomic<uint64_t> restarts{0};
   std::atomic<bool> warned_format{false};
+  macos::FrameIntegrityGuard integrity;
+  unsigned consecutive_bad = 0;  // frame queue only
+  int restart_after_bad = 3;
+  std::atomic<bool> stopping{true};
+  std::atomic<bool> recovering{false};
+  std::mutex recovery_mutex;
+  std::condition_variable recovery_cv;
+  bool recovery_pending = false;  // protected by recovery_mutex
+  std::thread recovery_thread;
+  std::chrono::steady_clock::time_point report_time;
+  std::chrono::steady_clock::time_point first_sample_time, last_sample_time;
+  uint64_t report_frames = 0;
 
   device(std::shared_ptr<context> parent, AVCaptureDevice *av)
       : parent(std::move(parent)), av(av) {
@@ -266,8 +310,13 @@ struct device {
       usb::UvcTopology t;
       if (!usb::ParseTopology(list[i], &t)) continue;
       // Without exclusive access libusb still sends default-pipe requests.
-      if (libusb_open(list[i], &usb) == 0) topo = t;
-      else usb = nullptr;
+      const int rc = libusb_open(list[i], &usb);
+      if (rc == 0) topo = t;
+      else {
+        usb = nullptr;
+        std::cout << "[avf] libusb_open failed: " << libusb_error_name(rc)
+                  << std::endl;
+      }
     }
     if (list) libusb_free_device_list(list, 1);
     if (!usb)
@@ -307,18 +356,17 @@ struct device {
           CMVideoFormatDescriptionGetDimensions(f.formatDescription);
       if (d.width != w || d.height != h) continue;
       const FourCharCode sub = CMFormatDescriptionGetMediaSubType(f.formatDescription);
-      if (!best || sub == kCVPixelFormatType_422YpCbCr8_yuvs) best = f;
+      if (sub != kCVPixelFormatType_422YpCbCr8_yuvs) continue;
+      if (!best) best = f;
+      for (AVFrameRateRange *r in f.videoSupportedFrameRateRanges)
+        if (requested_fps >= r.minFrameRate - 0.01 &&
+            requested_fps <= r.maxFrameRate + 0.01) best = f;
     }
     if (!best) {
       std::ostringstream os;
-      os << "[avf] " << name << " offers no " << w << "x" << h << " format";
+      os << "[avf] " << name << " offers no native YUY2 " << w << "x" << h;
       throw std::runtime_error(os.str());
     }
-    if (CMFormatDescriptionGetMediaSubType(best.formatDescription) !=
-        kCVPixelFormatType_422YpCbCr8_yuvs)
-      std::cout << "[avf] WARNING: native format is not YUY2; frames will be "
-                   "converted and are unusable"
-                << std::endl;
     format = best;
     width = w;
     height = h;
@@ -329,8 +377,18 @@ struct device {
     if (fps <= 0) return;
     for (AVFrameRateRange *r in format.videoSupportedFrameRateRanges) {
       if (fps < r.minFrameRate - 0.01 || fps > r.maxFrameRate + 0.01) continue;
-      av.activeVideoMinFrameDuration = CMTimeMake(1, fps);
-      av.activeVideoMaxFrameDuration = CMTimeMake(1, fps);
+      // UVC devices commonly advertise rates such as 30.00003 Hz rather
+      // than the exact rational 30/1. AVFoundation rejects CMTimeMake(1, 30)
+      // for those fixed-rate formats even though maxFrameRate rounds to 30.
+      // Clamp only to advertised bounds. Using minFrameDuration alone
+      // would silently select maximum FPS in a continuous range.
+      CMTime duration = CMTimeMake(1, fps);
+      if (CMTimeCompare(duration, r.minFrameDuration) < 0)
+        duration = r.minFrameDuration;
+      if (CMTimeCompare(duration, r.maxFrameDuration) > 0)
+        duration = r.maxFrameDuration;
+      av.activeVideoMinFrameDuration = duration;
+      av.activeVideoMaxFrameDuration = duration;
       return;
     }
     std::cout << "[avf] " << fps << " fps not offered for this format; using "
@@ -348,6 +406,41 @@ struct device {
           "[avf] camera access denied: allow this app under System Settings > "
           "Privacy & Security > Camera");
 
+    // Query the active FPGA rate, never StoreCameraFrameRate (Flash).
+    // The historical profile defaults to 30 even when the camera runs at 60.
+    CameraFrameRateInfo rate;
+    std::string rate_error;
+    if (QueryCameraFrameRate(*this, &rate, &rate_error)) {
+      const int requested_fps = fps;
+      // Some devices split rates across distinct native format objects.
+      select_mode(width, height, rate.active_fps);
+      bool supported = false;
+      for (AVFrameRateRange *r in format.videoSupportedFrameRateRanges)
+        supported |= rate.active_fps >= r.minFrameRate - 0.01 &&
+                     rate.active_fps <= r.maxFrameRate + 0.01;
+      if (supported) {
+        std::cout << "[avf] active camera rate " << rate.active_fps
+                  << " Hz; host request " << requested_fps << " -> " << rate.active_fps
+                  << " Hz (read-only query)" << std::endl;
+        fps = rate.active_fps;
+      } else {
+        select_mode(width, height, requested_fps);
+        std::cout << "[avf] camera rate " << rate.active_fps
+                  << " Hz is not advertised for this format; host request remains "
+                  << fps << " Hz" << std::endl;
+      }
+    } else {
+      std::cout << "[avf] active rate query unavailable: " << rate_error
+                << "; using host request " << fps << " Hz" << std::endl;
+    }
+    integrity.Configure(width, height);
+    consecutive_bad = 0;
+    restart_after_bad = EnvInt("CYPERSTEREO_AVF_RESTART_AFTER_BAD", 3, 2, 120);
+    frames = 0; dropped = 0; delivered = 0; rejected = 0; restarts = 0;
+    warned_format = false;
+    recovery_pending = false;
+    recovering = false;
+
     NSError *error = nil;
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:av
                                                                         error:&error];
@@ -357,10 +450,11 @@ struct device {
 
     session = [[AVCaptureSession alloc] init];
     output = [[AVCaptureVideoDataOutput alloc] init];
-    output.videoSettings = @{
-      (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_422YpCbCr8_yuvs)
-    };
-    output.alwaysDiscardsLateVideoFrames = NO;
+    // Empty settings explicitly request device-native samples on macOS.
+    // Still verify 'yuvs' on every sample; conversion destroys raw lanes.
+    output.videoSettings = @{};
+    output.alwaysDiscardsLateVideoFrames =
+        EnvInt("CYPERSTEREO_AVF_DROP_LATE", 1, 0, 1) != 0;
     delegate = [[CyperFrameDelegate alloc] init];
     delegate.owner = this;
     queue = dispatch_queue_create(
@@ -386,34 +480,146 @@ struct device {
       throw std::runtime_error("[avf] cannot configure camera: " +
                                ToStd(error.localizedDescription));
     }
-    av.activeFormat = format;
-    configure_frame_rate();
+    @try {
+      av.activeFormat = format;
+      configure_frame_rate();
+    } @finally {
+      [av unlockForConfiguration];
+    }
+    report_time = std::chrono::steady_clock::now();
+    first_sample_time = {};
+    last_sample_time = {};
+    report_frames = 0;
+    stopping = false;
     [session startRunning];
-    [av unlockForConfiguration];
+    recovery_thread = std::thread([this] { recovery_loop(); });
     std::cout << "[avf] streaming " << name << " " << width << "x" << height
-              << "@" << fps << std::endl;
+              << " host=" << 1.0 / CMTimeGetSeconds(av.activeVideoMinFrameDuration)
+              << " Hz; native output, integrity guard enabled, drop_late="
+              << int(output.alwaysDiscardsLateVideoFrames) << std::endl;
   }
 
   void stop_streaming() {
     if (!session) return;
+    {
+      // Change the wait predicate under the same mutex as recovery_cv.wait,
+      // otherwise shutdown can lose a wakeup and hang while joining.
+      std::lock_guard<std::mutex> lock(recovery_mutex);
+      stopping = true;
+    }
+    recovery_cv.notify_all();
+    if (recovery_thread.joinable()) recovery_thread.join();
     [session stopRunning];
     [output setSampleBufferDelegate:nil queue:nil];
     // Drain a callback that may already be running on the frame queue.
     dispatch_sync(queue, ^{
                   });
     delegate.owner = nullptr;
-    std::cout << "[avf] stopped " << name << ": frames=" << frames.load()
-              << " dropped=" << dropped.load() << std::endl;
+    print_stats("stopped", true);
     session = nil;
     output = nil;
     delegate = nil;
     queue = nil;
   }
 
+  void print_stats(const char *event, bool total = false) {
+    // Use arrival times, not stopRunning latency or a very short final window.
+    const auto now = last_sample_time;
+    const double seconds = std::chrono::duration<double>(
+        now - (total ? first_sample_time : report_time)).count();
+    const uint64_t n = frames.load();
+    const uint64_t previous = total ? (n ? 1 : 0) : report_frames;
+    std::cout << "[avf] " << event << " " << name << ": received=" << n
+              << " delivered=" << delivered.load() << " rejected=" << rejected.load()
+              << " avf_dropped=" << dropped.load() << " restarts=" << restarts.load()
+              << " observed_hz=" << (seconds > 0 ? (n - previous) / seconds : 0)
+              << std::endl;
+    report_time = now;
+    report_frames = n;
+  }
+
+  void reject_frame(const char *reason, int flagged = 0, int checked = 0) {
+    const uint64_t count = ++rejected;
+    ++consecutive_bad;
+    if (count <= 8 || count % 120 == 0)
+      std::cout << "[avf] rejected frame: " << reason << " total=" << count
+                << " consecutive=" << consecutive_bad << " seams=" << flagged
+                << '/' << checked << std::endl;
+    if (consecutive_bad < static_cast<unsigned>(restart_after_bad) || stopping)
+      return;
+    bool expected = false;
+    if (!recovering.compare_exchange_strong(expected, true)) return;
+    {
+      std::lock_guard<std::mutex> lock(recovery_mutex);
+      recovery_pending = true;
+    }
+    recovery_cv.notify_one();
+  }
+
+  void recovery_loop() {
+    @autoreleasepool {
+      std::unique_lock<std::mutex> lock(recovery_mutex);
+      auto last_restart = std::chrono::steady_clock::time_point{};
+      while (!stopping) {
+        recovery_cv.wait(lock, [this] { return stopping || recovery_pending; });
+        if (stopping) break;
+        recovery_pending = false;
+        // Bound restart frequency; stop interrupts the wait immediately.
+        if (last_restart.time_since_epoch().count() != 0 &&
+            recovery_cv.wait_until(lock, last_restart + std::chrono::seconds(1),
+                                   [this] { return stopping.load(); })) break;
+        lock.unlock();
+        bool retry = false;
+        @try {
+          std::cout << "[avf] recovering after consecutive corrupt frames" << std::endl;
+          // Never stopRunning / dispatch_sync on the delegate's own queue.
+          [session stopRunning];
+          dispatch_sync(queue, ^{
+            integrity.Reset();
+            consecutive_bad = 0;
+          });
+          if (!stopping) {
+            ++restarts;
+            recovering = false;
+            [session startRunning];
+            if (!session.running) {
+              std::cout << "[avf] recovery did not start the session; retrying" << std::endl;
+              recovering = true;
+              retry = true;
+            }
+          }
+        } @catch (NSException *exception) {
+          std::cout << "[avf] stream recovery failed: "
+                    << ToStd(exception.reason) << std::endl;
+          // Stay gated, but schedule a rate-limited retry instead of freezing
+          // forever: gated callbacks cannot request another recovery.
+          recovering = true;
+          retry = true;
+        }
+        last_restart = std::chrono::steady_clock::now();
+        lock.lock();
+        if (retry && !stopping) recovery_pending = true;
+      }
+    }
+  }
+
   void on_sample(CMSampleBufferRef sample) {
+    if (stopping || recovering) return;
+    const uint64_t n = ++frames;
+    last_sample_time = std::chrono::steady_clock::now();
+    if (n == 1) {
+      first_sample_time = report_time = last_sample_time;
+      report_frames = 1;
+    }
+    if (n % 600 == 0) print_stats("stats");
+    if (!CMSampleBufferIsValid(sample) || !CMSampleBufferDataIsReady(sample)) {
+      reject_frame("sample-not-ready");
+      return;
+    }
     CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample);
-    if (!image) return;
-    CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+    if (!image) { reject_frame("missing-image"); return; }
+    PixelBufferReadLock image_lock(image);
+    if (!image_lock.locked) { reject_frame("buffer-lock"); return; }
     const size_t w = CVPixelBufferGetWidth(image);
     const size_t h = CVPixelBufferGetHeight(image);
     const OSType pixel = CVPixelBufferGetPixelFormatType(image);
@@ -424,12 +630,13 @@ struct device {
         std::cout << "[avf] unexpected frame " << w << "x" << h
                   << " pixel format 0x" << std::hex << pixel << std::dec
                   << "; frames are ignored" << std::endl;
-      CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+      reject_frame("pixel-format-or-size");
       return;
     }
     const auto *base = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(image));
     const size_t stride = CVPixelBufferGetBytesPerRow(image);
     const size_t row = w * 2;
+    if (!base || stride < row) { reject_frame("buffer-stride"); return; }
     const void *data = base;
     if (stride != row) {
       packed.resize(row * h);
@@ -437,14 +644,19 @@ struct device {
         std::memcpy(packed.data() + y * row, base + y * stride, row);
       data = packed.data();
     }
-    ++frames;
+    const auto result = integrity.Check(static_cast<const uint8_t *>(data), row * h);
+    if (!result.ok) {
+      reject_frame(result.reason, result.flagged, result.checked);
+      return;
+    }
+    consecutive_bad = 0;
     try {
       // The SDK copies the frame before the callback returns.
       callback(data, [] {});
+      ++delivered;
     } catch (const std::exception &e) {
       std::cout << "[avf] frame callback threw: " << e.what() << std::endl;
     }
-    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
   }
 };
 
@@ -454,7 +666,16 @@ void HandleSampleBuffer(device *owner, CMSampleBufferRef sample) {
   owner->on_sample(sample);
 }
 
-void HandleDroppedSample(device *owner) { ++owner->dropped; }
+void HandleDroppedSample(device *owner, CMSampleBufferRef sample) {
+  const uint64_t count = ++owner->dropped;
+  if (count <= 3 || count % 120 == 0) {
+    CFTypeRef reason = CMGetAttachment(sample,
+        kCMSampleBufferAttachmentKey_DroppedFrameReason, nullptr);
+    std::cout << "[avf] system dropped sample: "
+              << (reason ? ToStd([(__bridge id)reason description]) : "unknown")
+              << " total=" << count << std::endl;
+  }
+}
 
 std::shared_ptr<context> create_context() { return std::make_shared<context>(); }
 

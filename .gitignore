@@ -1,0 +1,4 @@
+# Local macOS dependencies and out-of-source build artifacts.
+/.conda-macos/
+/samples/build-macos*/
+/tests/build*/
