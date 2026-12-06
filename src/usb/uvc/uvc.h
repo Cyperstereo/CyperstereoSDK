@@ -14,6 +14,7 @@
 #ifndef CYPERSTEREO_UVC_H_
 #define CYPERSTEREO_UVC_H_
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -65,6 +66,15 @@ struct device;   // Opaque type representing access to a specific UVC device
  std::shared_ptr<context> create_context();
  std::vector<std::shared_ptr<device>> query_devices(
     std::shared_ptr<context> context);
+
+#if defined(CYPERSTEREO_UVC_LIBUSB)
+// Wrap an already opened usbfs file descriptor (Android:
+// UsbDeviceConnection.getFileDescriptor()). The caller keeps ownership of the
+// descriptor and must close it only after the device has been destroyed.
+// Returns nullptr when the descriptor is not a UVC camera.
+ std::shared_ptr<device> open_device_from_fd(
+    std::shared_ptr<context> context, intptr_t sys_fd);
+#endif
 
 // Static device properties
  std::string get_name(const device &device);

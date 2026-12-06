@@ -38,7 +38,15 @@
 #include <sched.h>
 #include <cerrno>
 #include <cstring>
+#if defined(__ANDROID__)
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 #else
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 #ifndef SCHED_FIFO
 #define SCHED_FIFO 0
 #endif
@@ -78,6 +86,38 @@ inline int PriorityForRole(ThreadRole role) {
   return c.main_priority;
 }
 
+#if defined(__linux__)
+// Bionic has no pthread_{set,get}affinity_np; sched_*affinity(0) addresses
+// the calling thread on Linux. Both return a pthread-style error number.
+inline int SetCurrentThreadAffinity(const cpu_set_t& set) {
+#if defined(__ANDROID__)
+  return sched_setaffinity(0, sizeof(set), &set) == 0 ? 0 : errno;
+#else
+  return pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#endif
+}
+
+inline int GetCurrentThreadAffinity(cpu_set_t* set) {
+#if defined(__ANDROID__)
+  return sched_getaffinity(0, sizeof(*set), set) == 0 ? 0 : errno;
+#else
+  return pthread_getaffinity_np(pthread_self(), sizeof(*set), set);
+#endif
+}
+#endif
+
+#if defined(__ANDROID__)
+// Apps cannot use SCHED_FIFO/RR; they may lower their own threads' nice value.
+inline int AndroidNiceForRole(ThreadRole role) {
+  switch (role) {
+    case ThreadRole::kPoll:   return -10;
+    case ThreadRole::kWorker: return -8;
+    case ThreadRole::kMain:   return -4;
+  }
+  return 0;
+}
+#endif
+
 // Pin the CURRENT thread to one logical CPU. x86 gives each of the 4 ISP
 // workers its own physical core (CPU0-3, with SMT siblings CPU4-7). A board
 // that declares a known topology may also use it: TARGET_BOARD=rk3588 pins
@@ -88,7 +128,7 @@ inline void PinThreadToCpu(int cpu) {
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(cpu, &set);
-  pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  SetCurrentThreadAffinity(set);
 #else
   (void)cpu;
 #endif
@@ -106,7 +146,7 @@ inline int RestrictCurrentThreadToCpuRange(int first_cpu, int last_cpu) {
   CPU_ZERO(&set);
   for (int cpu = first_cpu; cpu <= last_cpu; ++cpu)
     CPU_SET(cpu, &set);
-  int rc = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  int rc = SetCurrentThreadAffinity(set);
   if (rc != 0)
     return rc;
 
@@ -115,7 +155,7 @@ inline int RestrictCurrentThreadToCpuRange(int first_cpu, int last_cpu) {
   // exact cluster, not merely any non-empty subset of it.
   cpu_set_t actual;
   CPU_ZERO(&actual);
-  rc = pthread_getaffinity_np(pthread_self(), sizeof(actual), &actual);
+  rc = GetCurrentThreadAffinity(&actual);
   if (rc != 0)
     return rc;
   for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
@@ -139,14 +179,12 @@ class ScopedThreadAffinity {
  public:
   explicit ScopedThreadAffinity(int cpu) {
 #if defined(__linux__)
-    if (cpu < 0 ||
-        pthread_getaffinity_np(pthread_self(), sizeof(saved_), &saved_) != 0)
+    if (cpu < 0 || GetCurrentThreadAffinity(&saved_) != 0)
       return;
     cpu_set_t target;
     CPU_ZERO(&target);
     CPU_SET(cpu, &target);
-    restore_ = pthread_setaffinity_np(
-                   pthread_self(), sizeof(target), &target) == 0;
+    restore_ = SetCurrentThreadAffinity(target) == 0;
 #else
     (void)cpu;
 #endif
@@ -155,8 +193,7 @@ class ScopedThreadAffinity {
   ~ScopedThreadAffinity() {
 #if defined(__linux__)
     if (restore_)
-      (void)pthread_setaffinity_np(
-          pthread_self(), sizeof(saved_), &saved_);
+      (void)SetCurrentThreadAffinity(saved_);
 #endif
   }
 
@@ -175,7 +212,26 @@ class ScopedThreadAffinity {
 // and leaves the thread at default scheduling, so the program keeps running
 // (just without the RT guarantee). Success is logged once per role.
 inline void ApplyThreadPriority(ThreadRole role, const char* name = "") {
-#if defined(__linux__)
+#if defined(__ANDROID__)
+  if (!GetThreadPriorityConfig().enable) return;
+  const int nice = AndroidNiceForRole(role);
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), nice) != 0) {
+    static std::once_flag warned;
+    const int err = errno;
+    std::call_once(warned, [err] {
+      std::cerr << "[prio] cannot raise thread priority (" << std::strerror(err)
+                << "). Continuing with default scheduling." << std::endl;
+    });
+    return;
+  }
+  static std::once_flag logged[3];
+  const int idx = static_cast<int>(role);
+  if (idx >= 0 && idx < 3) {
+    std::call_once(logged[idx], [name, nice] {
+      std::cout << "[prio] thread '" << name << "' nice=" << nice << std::endl;
+    });
+  }
+#elif defined(__linux__)
   const ThreadPriorityConfig& c = GetThreadPriorityConfig();
   if (!c.enable) return;
 
@@ -205,6 +261,13 @@ inline void ApplyThreadPriority(ThreadRole role, const char* name = "") {
                 << " prio=" << sp.sched_priority << std::endl;
     });
   }
+#elif defined(__APPLE__)
+  (void)name;
+  if (!GetThreadPriorityConfig().enable) return;
+  pthread_set_qos_class_self_np(role == ThreadRole::kMain
+                                    ? QOS_CLASS_USER_INITIATED
+                                    : QOS_CLASS_USER_INTERACTIVE,
+                                0);
 #else
   (void)role;
   (void)name;
@@ -231,7 +294,7 @@ inline void ApplyPollThreadPlacement(const char* name = "uvc-poll") {
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(static_cast<int>(cpu), &set);
-  const int rc = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  const int rc = SetCurrentThreadAffinity(set);
   if (rc != 0) {
     std::cerr << "[uvc] failed to pin " << (name ? name : "poll") << " to cpu" << cpu
               << " (" << std::strerror(rc) << ")\n";

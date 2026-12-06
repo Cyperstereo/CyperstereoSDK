@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cypress FX3 camera: VID 0x04B4, PID 0x00F8 / 0x00F9 (decimal below). -->
+<resources>
+    <usb-device vendor-id="1204" product-id="248" />
+    <usb-device vendor-id="1204" product-id="249" />
+</resources>

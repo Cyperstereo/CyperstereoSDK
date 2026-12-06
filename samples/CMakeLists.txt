@@ -46,18 +46,20 @@ endif()
 #   cmake -DTARGET_BOARD=jetson-xavier ..  # Jetson AGX/NX Xavier (NVIDIA Carmel, ARMv8.2)
 #   cmake -DTARGET_BOARD=jetson-orin ..    # Jetson AGX/Orin NX/Nano (Cortex-A78AE)
 #   cmake -DTARGET_BOARD=jetson-thor ..    # Jetson Thor (Neoverse-V3AE, ARMv9)
+#   cmake -DTARGET_BOARD=apple-m1 ..       # macOS release build, Apple M1 and later
+#   cmake -DTARGET_BOARD=android-arm64 ..  # Android arm64-v8a (NDK)
 # On a Jetson (or any board) that you build ON-DEVICE, the default 'auto' uses
 # -mcpu=native, which is ideal; the explicit boards above are for cross-builds.
 include(CheckCXXCompilerFlag)
 
 set(TARGET_BOARD "auto" CACHE STRING
-    "CPU tuning: auto|native|rk3576|rk3588|sunrise-x5|pi5|pi4|pi3|jetson-xavier|jetson-orin|jetson-thor|generic")
+    "CPU tuning: auto|native|rk3576|rk3588|sunrise-x5|pi5|pi4|pi3|jetson-xavier|jetson-orin|jetson-thor|apple-m1|android-arm64|generic")
 set_property(CACHE TARGET_BOARD PROPERTY STRINGS
     auto native rk3576 rk3588 sunrise-x5 pi5 pi4 pi3
-    jetson-xavier jetson-orin jetson-thor generic)
+    jetson-xavier jetson-orin jetson-thor apple-m1 android-arm64 generic)
 string(TOLOWER "${TARGET_BOARD}" TARGET_BOARD)
 if(NOT TARGET_BOARD MATCHES
-   "^(auto|native|rk3576|rk3588|sunrise-x5|pi5|pi4|pi3|jetson-xavier|jetson-orin|jetson-thor|generic)$")
+   "^(auto|native|rk3576|rk3588|sunrise-x5|pi5|pi4|pi3|jetson-xavier|jetson-orin|jetson-thor|apple-m1|android-arm64|generic)$")
   message(FATAL_ERROR "Unknown TARGET_BOARD=${TARGET_BOARD}")
 endif()
 
@@ -135,10 +137,14 @@ elseif(_proc MATCHES "^(aarch64|arm64)")
   elseif(TARGET_BOARD STREQUAL "jetson-thor")
     # Neoverse-V3AE (ARMv9-A); fall back progressively for older toolchains.
     set(_cands "-mcpu=neoverse-v3ae" "-mcpu=neoverse-v2" "-march=armv9-a" "-march=armv8-a+simd")
-  elseif(TARGET_BOARD STREQUAL "generic" OR
+  elseif(TARGET_BOARD STREQUAL "apple-m1")
+    set(_cands "-mcpu=apple-m1" "-march=armv8.4-a+simd" "-march=armv8-a+simd")
+  elseif(TARGET_BOARD STREQUAL "generic" OR TARGET_BOARD STREQUAL "android-arm64" OR
+         CMAKE_SYSTEM_NAME STREQUAL "Android" OR
          (TARGET_BOARD STREQUAL "auto" AND CMAKE_CROSSCOMPILING))
     # A cross compiler's -mcpu=native would tune for the build host. Keep
-    # auto cross builds on the portable AArch64+NEON baseline instead.
+    # auto cross builds (and every Android phone) on the portable
+    # AArch64+NEON baseline instead.
     set(_cands "-march=armv8-a+simd")
   else() # on-device auto / native
     set(_cands "-mcpu=native" "-march=armv8-a+simd")
@@ -272,25 +278,18 @@ include_directories(
   ${OpenCV_INCLUDE_DIRS}
 )
 
-if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
-  message("WIN OS.")
-  add_library(Cyperlib STATIC
-    ../src/usb/uvc/uvc.h
-    ../src/usb/uvc/types.h
-    ../src/usb/uvc/win/uvc-wmf.cc)
-elseif (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-  message("MAC OS.")
-elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message("LINUX OS.")
-  add_library(Cyperlib STATIC
-    ../src/usb/uvc/uvc.h
-    ../src/usb/uvc/types.h
-    ../src/usb/uvc/linux/uvc-v4l2.cc)
-else()
-  message(FATAL_ERROR "Unsupported OS.")
-endif()
+message("${CMAKE_SYSTEM_NAME} OS.")
+add_library(Cyperlib STATIC ../src/usb/uvc/uvc.h)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/CyperstereoUvcBackend.cmake")
+cyperstereo_add_uvc_backend(Cyperlib "${CMAKE_CURRENT_SOURCE_DIR}/..")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/CyperstereoIsp.cmake")
 cyperstereo_add_isp(Cyperlib "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+# Android apps link Cyperlib through android/cyperstereo-sdk; the console
+# samples below need a terminal and a writable working directory.
+if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+  return()
+endif()
 
 add_executable(capture_image_imu
   capture_image_imu.cc)

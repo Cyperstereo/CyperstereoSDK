@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cyperstereo View</string>
+    <string name="connect">连接</string>
+    <string name="disconnect">断开</string>
+    <string name="snapshot">拍照</string>
+    <string name="zoom">切换视图</string>
+    <string name="record">开始录制</string>
+    <string name="stop_record">停止录制</string>
+    <string name="no_camera">未找到相机（VID 04B4 / PID 00F8/00F9），请用 USB 3 接口连接</string>
+    <string name="need_camera_permission">Android 访问 USB 相机需要“相机”权限</string>
+    <string name="usb_denied">未获得 USB 访问权限</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.usb.host" android:required="true" />
+    <!-- Android 10+ grants USB Video Class devices only to apps holding CAMERA. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+</manifest>

@@ -27,6 +27,9 @@
 #include <opencv2/highgui/highgui.hpp>
 #include <opencv2/imgproc/imgproc.hpp>
 #include <opencv2/core/hal/intrin.hpp>
+#if defined(CV_NEON) && CV_NEON && CV_VERSION_MAJOR >= 4
+#include "opencv4_neon_ops.h"
+#endif
 #include "uvc.h"
 #include "bayer_format.h"
 #include "smartsens_metadata.h"
@@ -8826,7 +8829,51 @@ inline bool FastNeonYccAsmEnabled() {
 
 // GCC 9 lowers vget_low_* operands, vcombine and the narrow + *_high pairs
 // with extra d-register moves, and copies vst3q_u8 operands into a fresh
-// register triple. These single-purpose asm forms avoid both.
+// register triple. These single-purpose asm forms avoid both. Clang rejects
+// the GCC-only "x" constraint and a few of the tied multi-width operands, so
+// it uses the matching intrinsics (same instructions).
+#if defined(__clang__)
+inline uint8x16_t FastNeonQmovunPair(int16x8_t lo, int16x8_t hi) {
+  return vqmovun_high_s16(vqmovun_s16(lo), hi);
+}
+
+inline uint16x8_t FastNeonRshrn12Pair(uint32x4_t lo, uint32x4_t hi) {
+  return vrshrn_high_n_u32(vrshrn_n_u32(lo, 12), hi, 12);
+}
+
+inline uint8x16_t FastNeonRshrn3Pair(uint16x8_t lo, uint16x8_t hi) {
+  return vrshrn_high_n_u16(vrshrn_n_u16(lo, 3), hi, 3);
+}
+
+inline uint8x16_t FastNeonUqrshrn7Pair(uint16x8_t lo, uint16x8_t hi) {
+  return vqrshrn_high_n_u16(vqrshrn_n_u16(lo, 7), hi, 7);
+}
+
+inline uint32x4_t FastNeonUmlalLoLane0(uint32x4_t acc, uint16x8_t y,
+                                      uint16x4_t a) {
+  return vmlal_lane_u16(acc, vget_low_u16(y), a, 0);
+}
+
+inline uint32x4_t FastNeonUmlalLoLane2(uint32x4_t acc, uint16x8_t y,
+                                      uint16x4_t a) {
+  return vmlal_lane_u16(acc, vget_low_u16(y), a, 2);
+}
+
+inline uint16x8_t FastNeonUmullLo(uint8x16_t a, uint8x16_t b) {
+  return vmull_u8(vget_low_u8(a), vget_low_u8(b));
+}
+
+inline uint16x8_t FastNeonUxtlLo(uint8x16_t v) {
+  return vmovl_u8(vget_low_u8(v));
+}
+
+// sat_u8 of eight s16 lanes with each byte doubled: [p0 p0 p1 p1 .. p7 p7].
+inline uint8x16_t FastNeonSatDup(int16x8_t v) {
+  const uint8x8_t n = vqmovun_s16(v);
+  const uint8x8x2_t z = vzip_u8(n, n);
+  return vcombine_u8(z.val[0], z.val[1]);
+}
+#else
 inline uint8x16_t FastNeonQmovunPair(int16x8_t lo, int16x8_t hi) {
   uint8x16_t r;
   __asm__("sqxtun %0.8b, %1.8h\n\tsqxtun2 %0.16b, %2.8h"
@@ -8890,11 +8937,21 @@ inline uint8x16_t FastNeonSatDup(int16x8_t v) {
           : "w"(v));
   return r;
 }
+#endif
 
 // out_c = uqsub(uqadd(u, p_c), n_c) for B/G/R, then ST3 of 16 pixels.
 inline void FastNeonStoreBgrU8(uchar *dst, uint8x16_t u, uint8x16_t bp,
                                uint8x16_t bn, uint8x16_t gp, uint8x16_t gn,
                                uint8x16_t rp, uint8x16_t rn) {
+  // Same uqadd / uqsub / st3 sequence as the GCC asm below. Clang rejects
+  // a uint8x16x3_t early-clobber "w" operand.
+#if defined(__clang__)
+  uint8x16x3_t t;
+  t.val[0] = vqsubq_u8(vqaddq_u8(u, bp), bn);
+  t.val[1] = vqsubq_u8(vqaddq_u8(u, gp), gn);
+  t.val[2] = vqsubq_u8(vqaddq_u8(u, rp), rn);
+  vst3q_u8(dst, t);
+#else
   uint8x16x3_t t;
   __asm__("uqadd %S1.16b, %3.16b, %4.16b\n\t"
           "uqadd %T1.16b, %3.16b, %6.16b\n\t"
@@ -8906,6 +8963,7 @@ inline void FastNeonStoreBgrU8(uchar *dst, uint8x16_t u, uint8x16_t bp,
           : "=m"(*reinterpret_cast<uchar(*)[48]>(dst)), "=&w"(t)
           : "r"(dst), "w"(u), "w"(bp), "w"(bn), "w"(gp), "w"(gn), "w"(rp),
             "w"(rn));
+#endif
 }
 
 // BT.601 limited-range NV12 from 8-bit RGB with the same 20-bit fixed-point
@@ -11108,26 +11166,43 @@ inline bool FastNeonTailRowsEnabled() {
 
 // Eight bytes from p, each doubled: [p0 p0 p1 p1 .. p7 p7].
 inline uint8x16_t FastNeonLoadRepeat2(const uchar *p) {
+#if defined(__clang__)
+  const uint8x8_t n = vld1_u8(p);
+  const uint8x8x2_t z = vzip_u8(n, n);
+  return vcombine_u8(z.val[0], z.val[1]);
+#else
   const uint8x16_t q = vcombine_u8(vld1_u8(p), vdup_n_u8(0));
   uint8x16_t r;
   __asm__("zip1 %0.16b, %1.16b, %1.16b" : "=w"(r) : "w"(q));
   return r;
+#endif
 }
 
 // Round half away from zero of x / 128 for both halves, narrowed:
 // (x + (x >> 31) + 64) >> 7.
 inline int16x8_t FastNeonRoundAway7Pair(int32x4_t lo, int32x4_t hi) {
+#if defined(__clang__)
+  lo = vaddq_s32(lo, vshrq_n_s32(lo, 31));
+  hi = vaddq_s32(hi, vshrq_n_s32(hi, 31));
+  return vcombine_s16(vrshrn_n_s32(lo, 7), vrshrn_n_s32(hi, 7));
+#else
   int16x8_t r;
   __asm__("ssra %1.4s, %1.4s, #31\n\tssra %2.4s, %2.4s, #31\n\t"
           "rshrn %0.4h, %1.4s, #7\n\trshrn2 %0.8h, %2.4s, #7"
           : "=&w"(r), "+w"(lo), "+w"(hi));
   return r;
+#endif
 }
 
 inline int32x4_t FastNeonAddwLo(int32x4_t acc, uint16x8_t v) {
+#if defined(__clang__)
+  return vreinterpretq_s32_u32(
+      vaddw_u16(vreinterpretq_u32_s32(acc), vget_low_u16(v)));
+#else
   int32x4_t r;
   __asm__("uaddw %0.4s, %1.4s, %2.4h" : "=w"(r) : "w"(acc), "w"(v));
   return r;
+#endif
 }
 
 // FastReconstructChroma16Neon for one row pair of one plane, 16-aligned
@@ -11186,12 +11261,18 @@ static __attribute__((noinline)) int FastReconstructRowPairNeon(
 // FastBlendChroma8Neon: the step never passes f, so s +/- m cannot wrap.
 inline uint8x16_t FastNeonBlendU8(uint8x16_t s, uint8x16_t f, uint8x16_t a) {
   const uint8x16_t d = vabdq_u8(f, s);
+#if defined(__clang__)
+  const uint8x16_t m = vrshrn_high_n_u16(
+      vrshrn_n_u16(vmull_u8(vget_low_u8(d), vget_low_u8(a)), 8),
+      vmull_high_u8(d, a), 8);
+#else
   uint8x16_t m;
   __asm__("umull %0.8h, %1.8b, %2.8b" : "=&w"(m) : "w"(d), "w"(a));
   const uint16x8_t p_hi = vmull_high_u8(d, a);
   __asm__("rshrn %0.8b, %0.8h, #8\n\trshrn2 %0.16b, %1.8h, #8"
           : "+w"(m)
           : "w"(p_hi));
+#endif
   return vbslq_u8(vcgtq_u8(f, s), vaddq_u8(s, m), vsubq_u8(s, m));
 }
 
