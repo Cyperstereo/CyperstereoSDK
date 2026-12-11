@@ -932,9 +932,12 @@ bool xu_control_range(
 }
 */
 
+// Selector 10 (asynchronous IMU) is polled every few milliseconds.
+static bool xu_trace(uint8_t selector) { return selector != 10; }
+
 static void xu_control_get(const device &device, const xu &xu, uint8_t selector,
       uint16_t size, uint8_t *data) {
-  std::cout << static_cast<int>(selector) << std::endl;
+  if (xu_trace(selector)) std::cout << static_cast<int>(selector) << std::endl;
   auto &&ks_control = const_cast<uvc::device &>(device).get_ks_control(xu);
 
   KSP_NODE node;
@@ -950,14 +953,16 @@ static void xu_control_get(const device &device, const xu &xu, uint8_t selector,
 
   if (bytes_received != size)
     throw_error() << "xu_control_get did not return enough data";
-  std::cout << static_cast<int>(selector)
-      << ": size=" << size << ", data=[" << to_string(size, data) << "]" << std::endl;
+  if (xu_trace(selector))
+    std::cout << static_cast<int>(selector)
+        << ": size=" << size << ", data=[" << to_string(size, data) << "]" << std::endl;
 }
 
 static void xu_control_set(const device &device, const xu &xu, uint8_t selector,
       uint16_t size, uint8_t *data) {
+  if (xu_trace(selector))
     std::cout << static_cast<int>(selector)
-      << ": size=" << size << ", data=[" << to_string(size, data) << "]" << std::endl;
+        << ": size=" << size << ", data=[" << to_string(size, data) << "]" << std::endl;
   auto &&ks_control = const_cast<uvc::device &>(device).get_ks_control(xu);
 
   KSP_NODE node;
@@ -970,7 +975,7 @@ static void xu_control_set(const device &device, const xu &xu, uint8_t selector,
   ULONG bytes_received = 0;
   check("IKsControl::KsProperty", ks_control->KsProperty(
       (PKSPROPERTY)&node, sizeof(node), data, size, &bytes_received));
-  std::cout << static_cast<int>(selector) << " done" << std::endl;
+  if (xu_trace(selector)) std::cout << static_cast<int>(selector) << " done" << std::endl;
 }
 
 static int32_t xu_control_range_basic(const device &device, const xu &xu, uint8_t selector, uint8_t id) {

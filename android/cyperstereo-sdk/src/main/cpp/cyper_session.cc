@@ -549,6 +549,7 @@ void Session::Start() {
   if (d.streaming) return;
   d.stop = false;
   Impl *p = impl_.get();
+  if (!d.frame_info.async_imu) EnableAsyncImu(d.frame_info, *d.device);
   uvc::set_device_mode(*d.device, d.profile.frame_width, d.profile.frame_height,
                        static_cast<int>(Format::YUYV), d.profile.fps,
                        [p](const void *data, std::function<void()> continuation) {

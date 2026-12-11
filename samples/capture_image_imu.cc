@@ -571,6 +571,7 @@ static int run(int argc, char *argv[]) {
       std::cerr << "[fps] cannot store the frame rate: " << error << std::endl;
     }
   }
+  cyperstereo::EnableAsyncImu(frame_info, *cyperstereo_device);
   cyperstereo::uvc::set_device_mode(
     *cyperstereo_device, profile.frame_width, profile.frame_height,
     static_cast<int>(cyperstereo::Format::YUYV), profile.fps,

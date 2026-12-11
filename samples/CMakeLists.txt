@@ -297,6 +297,8 @@ add_executable(save_image_imu
   save_image_imu.cc)
 target_link_libraries(capture_image_imu Cyperlib ${OpenCV_LIBRARIES})
 target_link_libraries(save_image_imu Cyperlib ${OpenCV_LIBRARIES})
+add_executable(async_imu async_imu.cc)
+target_link_libraries(async_imu Cyperlib ${OpenCV_LIBRARIES})
 
 # Optional Livox-SDK2 (Mid-360). See src/lidar/livox_recorder.h.
 option(CYPERSTEREO_WITH_LIVOX "Receive Livox Mid-360 data when Livox-SDK2 is found" ON)

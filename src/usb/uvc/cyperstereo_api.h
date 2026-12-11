@@ -35,6 +35,7 @@
 #include "bayer_format.h"
 #include "smartsens_metadata.h"
 #include "camera_frame_rate.h"
+#include "imu_async.h"
 #include "ar0234_diagnostics.h"
 #include "ar0234_temperature.h"
 #include "ar0234_exposure_meter.h"
@@ -1177,6 +1178,12 @@ struct FrameInfo {
   // Plane sets retired while a consumer still referenced them; see
   // RecycleFramePlanes.
   std::vector<std::array<cv::Mat, 4>> plane_pool;
+
+  // Set by EnableAsyncImu: the IMU source for framestream.imu.
+  std::shared_ptr<AsyncImuFeed> async_imu;
+  // Image timestamp of the first published frame; IMU samples up to it are
+  // dropped (negative until that frame).
+  double imu_start_timestamp{-1.0};
 
   void Init(const CameraProfile &p) {
     profile = p;
@@ -14609,6 +14616,31 @@ inline bool FindCyperstereoDevices(
   return true;
 }
 
+// Starts the asynchronous IMU path (imu_async.h) for this camera; call it
+// before streaming.  SetStreamData then checks it against the metadata row
+// and, once they agree, stops parsing the metadata-row IMU.  Returns false
+// and keeps the metadata-row IMU when the camera has no such path or the
+// environment sets CYPERSTEREO_ASYNC_IMU=0.  The device must outlive
+// frame_info.
+inline bool EnableAsyncImu(FrameInfo &frame_info, const uvc::device &device) {
+  const char *env = std::getenv("CYPERSTEREO_ASYNC_IMU");
+  if (env != nullptr && std::string(env) == "0") {
+    std::cout << "[imu] CYPERSTEREO_ASYNC_IMU=0: metadata-row IMU" << std::endl;
+    return false;
+  }
+  auto feed = std::make_shared<AsyncImuFeed>(device);
+  std::string error;
+  if (!feed->Start(&error)) {
+    std::cout << "[imu] metadata-row IMU: " << error << std::endl;
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(frame_info.mtx);
+  frame_info.async_imu = std::move(feed);
+  std::cout << "[imu] asynchronous IMU found; checking it against the "
+               "metadata row" << std::endl;
+  return true;
+}
+
 // Replace the metadata span with the same-phase donor row, then rotate
 // image1 and image2 by 180 degrees. Telemetry words are already copied.
 // image3/image4 are left in transport orientation.
@@ -15263,8 +15295,10 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           rec.img_ms = static_cast<int>(image_count_ms);
           rec.img_s = static_cast<int>(image_count_s);
           rec.image_ts = fs.image_timestamp;
-          rec.imu_n = imu_slots;
-          for (int i = 0; i < imu_slots; ++i) {
+          AsyncImuFeed *const async_imu = frame_info.async_imu.get();
+          const bool parse_row_imu = !async_imu || async_imu->RowImuNeeded();
+          rec.imu_n = parse_row_imu ? imu_slots : 0;
+          for (int i = 0; i < rec.imu_n; ++i) {
             const int base = ImuSlotBaseCol(i, imu_legacy_slots);
             rec.imu_ms[i] = meta_u(base + 0);
             rec.imu_s[i] = meta_u(base + 1);
@@ -15363,7 +15397,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           int valid_samples = 0;
           double prev_ts = -1.0;
           double prev_temp = frame_info.last_imu_temperature;
-          for (int i = 0; i < imu_slots; ++i) {
+          for (int i = 0; parse_row_imu && i < imu_slots; ++i) {
             const int base = ImuSlotBaseCol(i, imu_legacy_slots);
             // Software 05 explicitly zero-fills an unused 13th slot and all
             // slots on an unprefilled startup frame; the extension slots are
@@ -15418,11 +15452,57 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             fs.imu.gyro_y[k] = meta_s(base + 6) * BMI088_GYRO_SEN;
             fs.imu.gyro_z[k] = meta_s(base + 7) * BMI088_GYRO_SEN;
             fs.imu.temperature[k] = temp;
+            if (async_imu) {
+              uint16_t words[7];
+              for (int w = 0; w < 7; ++w)
+                words[w] = static_cast<uint16_t>(meta_u(base + 2 + w));
+              async_imu->CheckRowSample(ts, words);
+            }
             prev_ts = ts;
             prev_temp = temp;
             ++valid_samples;
           }
-          if (valid_samples == 0 && imu_slots > 0) {
+          if (async_imu) {
+            async_imu->EndFrame(fs.image_timestamp);
+            if (!parse_row_imu) {
+              AsyncImuSample s[kImuMaxSamplesPerFrame];
+              valid_samples = async_imu->Take(frame_info.last_imu_timestamp,
+                                              fs.image_timestamp, s,
+                                              kImuMaxSamplesPerFrame);
+              for (int k = 0; k < valid_samples; ++k) {
+                fs.imu.imu_timestamp[k] = s[k].timestamp;
+                fs.imu.acc_x[k] = s[k].acc[0];
+                fs.imu.acc_y[k] = s[k].acc[1];
+                fs.imu.acc_z[k] = s[k].acc[2];
+                fs.imu.gyro_x[k] = s[k].gyro[0];
+                fs.imu.gyro_y[k] = s[k].gyro[1];
+                fs.imu.gyro_z[k] = s[k].gyro[2];
+                fs.imu.temperature[k] = s[k].temperature;
+              }
+            }
+          }
+          // IMU starts after the first frame: drop the samples up to it.
+          if (frame_info.imu_start_timestamp < 0.0)
+            frame_info.imu_start_timestamp = fs.image_timestamp;
+          if (frame_info.last_imu_timestamp <= frame_info.imu_start_timestamp) {
+            int kept = 0;
+            for (int k = 0; k < valid_samples; ++k) {
+              if (fs.imu.imu_timestamp[k] <= frame_info.imu_start_timestamp)
+                continue;
+              fs.imu.imu_timestamp[kept] = fs.imu.imu_timestamp[k];
+              fs.imu.acc_x[kept] = fs.imu.acc_x[k];
+              fs.imu.acc_y[kept] = fs.imu.acc_y[k];
+              fs.imu.acc_z[kept] = fs.imu.acc_z[k];
+              fs.imu.gyro_x[kept] = fs.imu.gyro_x[k];
+              fs.imu.gyro_y[kept] = fs.imu.gyro_y[k];
+              fs.imu.gyro_z[kept] = fs.imu.gyro_z[k];
+              fs.imu.temperature[kept] = fs.imu.temperature[k];
+              ++kept;
+            }
+            valid_samples = kept;
+          }
+          if (parse_row_imu && valid_samples == 0 && imu_slots > 0 &&
+              frame_info.last_imu_timestamp > 0.0) {
             static int imu_empty_logs = 0;
             if (imu_empty_logs < 5 || imu_empty_logs % 300 == 0) {
               double t0 = meta_s(kMetaImuBaseCol + 8);
@@ -15444,6 +15524,32 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             ++imu_empty_logs;
           }
           fs.imu.imu_count = valid_samples;
+          // CYPERSTEREO_IMU_CSV=path: every published IMU sample, per frame
+          // (source 0 = metadata row, 1 = asynchronous path).
+          static FILE *const imu_csv = [] {
+            const char *path = std::getenv("CYPERSTEREO_IMU_CSV");
+            FILE *f = path ? std::fopen(path, "w") : nullptr;
+            if (f)
+              std::fprintf(f, "frame,image_ts,source,imu_ts,acc_x,acc_y,acc_z,"
+                              "gyro_x,gyro_y,gyro_z,temperature\n");
+            return f;
+          }();
+          if (imu_csv) {
+            for (int k = 0; k < valid_samples; ++k)
+              std::fprintf(imu_csv,
+                           "%llu,%.4f,%d,%.4f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.3f\n",
+                           static_cast<unsigned long long>(frame_info.frame_seq),
+                           fs.image_timestamp, parse_row_imu ? 0 : 1,
+                           fs.imu.imu_timestamp[k], fs.imu.acc_x[k],
+                           fs.imu.acc_y[k], fs.imu.acc_z[k], fs.imu.gyro_x[k],
+                           fs.imu.gyro_y[k], fs.imu.gyro_z[k],
+                           fs.imu.temperature[k]);
+            if (valid_samples == 0)
+              std::fprintf(imu_csv, "%llu,%.4f,%d,,,,,,,,\n",
+                           static_cast<unsigned long long>(frame_info.frame_seq),
+                           fs.image_timestamp, parse_row_imu ? 0 : 1);
+            std::fflush(imu_csv);
+          }
           if (valid_samples > 0) frame_info.last_imu_temperature = prev_temp;
           rec.imu_n = valid_samples;
 

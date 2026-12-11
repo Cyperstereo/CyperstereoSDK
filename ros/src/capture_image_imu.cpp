@@ -172,6 +172,7 @@ int main(int argc, char *argv[]) {
                : (process_cameras == 3 && num_cameras > 3) ? "  show: C1/C2/C4"
                                                            : "");
   ROS_INFO("ISP mode: %s", FastBalancedIspEnabled() ? "fast-balanced" : "quality-reference");
+  cyperstereo::EnableAsyncImu(frame_info, *cyperstereo_device);
   cyperstereo::uvc::set_device_mode(
       *cyperstereo_device, profile.frame_width, profile.frame_height,
       static_cast<int>(cyperstereo::Format::YUYV), profile.fps,
