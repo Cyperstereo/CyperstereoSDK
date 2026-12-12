@@ -35,7 +35,7 @@ extern "C" __declspec(dllimport) unsigned int __stdcall timeEndPeriod(unsigned i
 // samples for older hosts.
 //
 // GET_CUR reply (little-endian counters):
-//   [0..1] 'I','M'  [2] version 1  [3] n (0..13)
+//   [0..1] 'I','M'  [2] version  [3] n (version 1: 0..13, version 2: 0..11)
 //   [4..7]   sequence number of sample 0
 //   [8..11]  FX3 polls that found its ring full
 //   [12..13] samples the FPGA dropped (its FIFO full; wraps)
@@ -46,6 +46,9 @@ extern "C" __declspec(dllimport) unsigned int __stdcall timeEndPeriod(unsigned i
 //   [19] FX3 SPI padding reads per bit: bits 0..3 SCK low, 4..7 SCK high
 //   [20 + 20 i] sample i: 10 big-endian words
 //     {hour, 0.1 ms, second, acc x/y/z, gyro x/y/z, temperature}
+//   version 2 (FPGA PPS_GPRMC_IN): [20 + 24 i], the same 10 words followed by
+//     the sample's pps_sensor_time {sec[7:0], sub[23:16]}, sub[15:0]
+//     (smartsens_metadata.h kPpsImageCol)
 // SET_CUR byte 0 = 'R' drops every queued sample and zeroes [8..11], [14..15].
 // Timestamps use the image clock: hour * 43200 + second + 0.1 ms / 10000,
 // the same as FrameStream::image_timestamp.
@@ -57,7 +60,11 @@ struct AsyncImuSample {
   double acc[3] = {};        // g
   double gyro[3] = {};       // rad/s
   double temperature = 0.0;  // deg C
-  uint16_t raw[10] = {};
+  uint16_t raw[12] = {};
+  // Version 2: pps_sensor_time sec[7:0] and sub (0.1 us); see PpsSecondsNear.
+  bool has_pps = false;
+  uint8_t pps_sec_lo = 0;
+  uint32_t pps_sub = 0;
 };
 
 struct AsyncImuStatus {
@@ -82,6 +89,8 @@ static constexpr uint8_t kXuSelector = 10;
 static constexpr int kPacketSize = 288;
 static constexpr int kSampleBytes = 20;
 static constexpr int kMaxSamples = 13;
+static constexpr int kSampleBytesV2 = 24;
+static constexpr int kMaxSamplesV2 = 11;
 // Same scale as the metadata-row decoder (cyperstereo_api.h BMI088_ACCEL_SEN,
 // BMI088_GYRO_SEN): +-6 g, +-2000 deg/s in rad/s.
 static constexpr double kAccelSen = 0.00018310546875;
@@ -113,9 +122,15 @@ inline uint16_t Le16(const uint8_t *p) {
   return static_cast<uint16_t>(p[0] | (p[1] << 8));
 }
 
-inline void Decode(const uint8_t *p, uint32_t sequence, AsyncImuSample *s) {
-  for (int i = 0; i < 10; ++i)
+inline void Decode(const uint8_t *p, uint32_t sequence, bool v2,
+                   AsyncImuSample *s) {
+  for (int i = 0; i < (v2 ? 12 : 10); ++i)
     s->raw[i] = static_cast<uint16_t>((p[2 * i] << 8) | p[2 * i + 1]);
+  if (v2) {
+    s->pps_sec_lo = static_cast<uint8_t>(s->raw[10] >> 8);
+    s->pps_sub = (static_cast<uint32_t>(s->raw[10] & 0xff) << 16) | s->raw[11];
+    s->has_pps = s->pps_sub < 10000000;
+  }
   s->sequence = sequence;
   s->timestamp = s->raw[0] * 43200.0 + s->raw[2] + s->raw[1] / 10000.0;
   for (int i = 0; i < 3; ++i) {
@@ -164,7 +179,7 @@ class AsyncImuReader {
                  "needs FX3 firmware and FPGA bitstream with IMU_SPI_ASYNC)";
       return false;
     }
-    if (probe[2] != 1) {
+    if (probe[2] != 1 && probe[2] != 2) {
       if (error) *error = "unsupported asynchronous IMU version";
       return false;
     }
@@ -188,7 +203,9 @@ class AsyncImuReader {
     if (!Transfer(device_, xu_, false, b) || b[0] != 'I' || b[1] != 'M')
       return false;
     ++status_.polls;
-    const int n = b[3] > kMaxSamples ? kMaxSamples : b[3];
+    const bool v2 = b[2] == 2;
+    const int max_n = v2 ? kMaxSamplesV2 : kMaxSamples;
+    const int n = b[3] > max_n ? max_n : b[3];
     const uint32_t first = Le32(b + 4);
     if (n > 0) {
       if (have_sequence_ && first != next_sequence_)
@@ -209,7 +226,8 @@ class AsyncImuReader {
     if (out) {
       for (int i = 0; i < n; ++i) {
         AsyncImuSample s;
-        Decode(b + 20 + i * kSampleBytes, first + i, &s);
+        Decode(b + 20 + i * (v2 ? kSampleBytesV2 : kSampleBytes), first + i,
+               v2, &s);
         out->push_back(s);
       }
     }
@@ -280,9 +298,10 @@ class AsyncImuReader {
 // After kVerifySamples identical samples the metadata-row IMU is no longer
 // parsed: each frame carries the asynchronous samples up to its image
 // timestamp.  A differing or missing sample, any sample dropped by the FPGA
-// FIFO or lost on the way to the host after the stream's first frame, or an
-// asynchronous path that delivers nothing, keeps (or puts back) the metadata
-// row as the source.
+// FIFO or lost on the way to the host after the stream's first frame, an
+// asynchronous path that delivers nothing, or an 800 Hz IMU (the FPGA sends
+// only 200 and 400 Hz asynchronously), keeps (or puts back) the metadata row
+// as the source.
 class AsyncImuFeed {
  public:
   enum class Source { kVerifying, kAsync, kMetadata };
@@ -326,11 +345,17 @@ class AsyncImuFeed {
     if (pending_.size() > kMaxQueued) pending_.pop_front();
   }
 
+  // IMU rate told from the metadata-row spacing; at 800 Hz the FPGA leaves
+  // the asynchronous path empty, so the next EndFrame falls back at once.
+  void SetRowImuRate(int hz) { row_imu_800_ = hz == 800; }
+
   // Once per frame, after its metadata-row samples; may change the source.
   void EndFrame(double image_ts) {
     if (source_ == Source::kMetadata) return;
     std::string reason = LossSinceOpen();
-    if (!reason.empty()) {
+    if (row_imu_800_ && source_ == Source::kVerifying) {
+      reason = "800 Hz IMU is carried by the metadata row only";
+    } else if (!reason.empty()) {
       // Falls back below.
     } else if (source_ == Source::kVerifying) {
       if (++frames_ % 300 == 0)
@@ -479,6 +504,7 @@ class AsyncImuFeed {
   std::deque<RowSample> pending_;
   Source source_ = Source::kVerifying;
   int verify_samples_ = kVerifySamples;
+  bool row_imu_800_ = false;
   uint64_t matched_ = 0, mismatched_ = 0, missing_ = 0, skipped_ = 0;
   int frames_ = 0, stall_frames_ = 0;
   uint64_t status_polls_ = 0;

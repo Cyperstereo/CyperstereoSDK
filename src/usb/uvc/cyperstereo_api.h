@@ -684,13 +684,23 @@ static constexpr int kMt9FrameHeight = 480;
 static constexpr int kMt9FrameFps = 60;
 
 static constexpr double kImuGapThresholdSec = 0.007;
-// 800 Hz IMU bitstreams (EZ_CAMERA_LINKER_Params.v IMU_RATE_HZ): 1.25 ms
-// spacing in 0.1 ms stamps (alternately 1.2 / 1.3 ms), so one lost sample is
-// a 2.4..2.6 ms step. The rate is told from the mean in-frame spacing, with
-// hysteresis: below 2.5 ms selects 800 Hz, above 4 ms returns to 200 Hz.
+// The IMU rate (200, 400 or 800 Hz; camera_param_tool "imu", applied at
+// power-up) is told from the mean in-frame spacing.  400 Hz: 2.5 ms, one
+// lost sample is a 5 ms step.  800 Hz: 1.25 ms in 0.1 ms stamps (alternately
+// 1.2 / 1.3 ms), one lost sample is a 2.4..2.6 ms step.  The current rate is
+// kept while the spacing stays within kImuRateKeep{Low,High} x its period
+// (the bands overlap, so a frame with a lost sample does not flip it).
+static constexpr double kImuGapThreshold400HzSec = 0.004;
 static constexpr double kImuGapThreshold800HzSec = 0.002;
-static constexpr double kImu800HzEnterPeriodSec = 0.0025;
-static constexpr double kImu800HzLeavePeriodSec = 0.004;
+static constexpr double kImuRateKeepLow = 0.7;
+static constexpr double kImuRateKeepHigh = 1.6;
+
+inline int ImuRateForPeriod(double period, int current) {
+  if (current > 0 && period >= kImuRateKeepLow / current &&
+      period <= kImuRateKeepHigh / current)
+    return current;
+  return period < 1.875e-3 ? 800 : period < 3.75e-3 ? 400 : 200;
+}
 
 // Dynamic IMU sample-count detection. Firmware 03/04/06 pack a variable number
 // of samples and can leave stale values in unused slots; firmware 05 reserves
@@ -832,7 +842,9 @@ inline bool IsValidCyperstereoSerial(const std::string &serial_num) {
 
 inline const CameraProfile &SelectSmartSensBySerial(
     const std::string &serial_num, const uvc::device *device = nullptr) {
-  const int camera_count = SmartSensCameraCountFromSerial(serial_num);
+  const int override_count = CameraCountOverride();
+  const int camera_count =
+      override_count ? override_count : SmartSensCameraCountFromSerial(serial_num);
   // S6 is an SC136HGS six-image unit even if an old UVC descriptor also
   // advertises another size. S0 stays the quad. Column 0 (02 / 04) only
   // names the board; the serial decides the lane layout.
@@ -868,7 +880,9 @@ inline const CameraProfile &SelectSmartSensBySerial(
 // 1600x1200 transport (3200x1200, or 1600x1200 for A2).
 inline const CameraProfile &SelectAr0234BySerial(
     const std::string &serial_num, const uvc::device *device = nullptr) {
-  const int camera_count = Ar0234CameraCountFromSerial(serial_num);
+  const int override_count = CameraCountOverride();
+  const int camera_count =
+      override_count ? override_count : Ar0234CameraCountFromSerial(serial_num);
   if (device) {
     const bool stereo = camera_count == 2;
     const bool has_1080 = uvc::has_frame_size(
@@ -1013,7 +1027,31 @@ struct IMUStreamData {
 	double gyro_z[kImuMaxSamplesPerFrame];
   double temperature[kImuMaxSamplesPerFrame];
   double imu_timestamp[kImuMaxSamplesPerFrame];
+  // pps_sensor_time of the sample in ns since 1970 (PpsTimeStreamData), 0 when
+  // the bitstream does not send it or it is not confirmed yet.
+  int64_t pps_time_ns[kImuMaxSamplesPerFrame];
   int imu_count;
+};
+
+// FPGA PPS_GPRMC_IN bitstreams (smartsens_metadata.h kPpsImageCol): the
+// pps_sensor_time, a device clock disciplined by an external 1 Hz PPS and
+// $xxRMC, captured at the image_timestamp instant and at every IMU sample.
+// It is GNSS UTC once synced; before that it counts from 0 at power-up.
+struct PpsTimeStreamData {
+  bool valid{false};           // this frame carries a confirmed block
+  bool has_image_time{false};  // image_time_ns / image_sec / image_sub set
+  int status{0};               // kPpsStatus* bits
+  bool synced{false};          // status & kPpsStatusSynced
+  bool locked{false};          // status & kPpsStatusLocked
+  int64_t image_time_ns{0};    // ns since 1970
+  uint32_t image_sec{0};       // UTC seconds
+  uint32_t image_sub{0};       // 0.1 us
+  int phase_error_ns{0};       // at the last accepted PPS
+  double rate_correction_ppm{0};
+  int steps{0};                // time set / seconds moved (8-bit, wraps)
+  int rmc_fixes{0};            // seconds corrected from RMC (8-bit, wraps)
+  int imu_entries{0};          // IMU samples in this row that have a pps time
+  bool imu_underrun{false};    // an IMU entry was missing since FPGA reset
 };
 
 struct GNSSStreamData {
@@ -1041,13 +1079,14 @@ struct FrameStreamData {
   cv::Mat right_front_image;
   IMUStreamData imu;
   GNSSStreamData gnss;
+  PpsTimeStreamData pps;
   std::string serial_num;
   uint32_t hardware_version{0};
   uint32_t software_version{0};
   // Frame rate reported by the metadata (10/15/20/30, SC136HGS also 60), 0
   // when the bitstream does not report it.
   int frame_rate{0};
-  // IMU sample rate (200 or 800 Hz) told from the sample spacing, 0 until a
+  // IMU sample rate (200, 400 or 800 Hz) told from the sample spacing, 0 until a
   // frame has carried at least three samples.
   int imu_rate_hz{0};
 	double image_timestamp;   // exposure END, common to all sensors (seconds)
@@ -1184,6 +1223,11 @@ struct FrameInfo {
   // Image timestamp of the first published frame; IMU samples up to it are
   // dropped (negative until that frame).
   double imu_start_timestamp{-1.0};
+  // Consecutive frames whose pps_sensor_time block decoded (kPpsConfirmFrames),
+  // and the latest image pps seconds (anchor for the IMU entries' sec[7:0]).
+  int pps_confirm{0};
+  bool pps_have_sec{false};
+  uint32_t pps_last_sec{0};
 
   void Init(const CameraProfile &p) {
     profile = p;
@@ -15389,6 +15433,62 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             return ts;
           };
 
+          // pps_sensor_time (FPGA PPS_GPRMC_IN); see kPpsImageCol.
+          fs.pps = PpsTimeStreamData{};
+          PpsMetaBlock pps_block{};
+          bool pps_row = false;
+          if (IsSmartSensProfile(prof) && lo_plane->cols >= kPpsMaxMetadataCols) {
+            uint16_t w[8];
+            for (int c = 0; c < 8; ++c)
+              w[c] = static_cast<uint16_t>(meta_u(kPpsImageCol + c));
+            pps_row = DecodePpsMetaBlock(
+                          w, static_cast<uint16_t>(meta_u(kPpsImuHeaderCol)),
+                          &pps_block) &&
+                      pps_block.imu_entries <= imu_slots;
+          }
+          frame_info.pps_confirm =
+              pps_row ? (std::min)(frame_info.pps_confirm + 1, kPpsConfirmFrames)
+                      : 0;
+          const bool pps_ok = frame_info.pps_confirm >= kPpsConfirmFrames;
+          if (!pps_ok) frame_info.pps_have_sec = false;
+          if (pps_ok) {
+            PpsTimeStreamData &p = fs.pps;
+            p.valid = true;
+            p.has_image_time = pps_block.has_image_time;
+            p.status = pps_block.status;
+            p.synced = (pps_block.status & kPpsStatusSynced) != 0;
+            p.locked = (pps_block.status & kPpsStatusLocked) != 0;
+            if (p.has_image_time) {
+              p.image_sec = pps_block.sec;
+              p.image_sub = pps_block.sub;
+              p.image_time_ns = PpsTimeNs(pps_block.sec, pps_block.sub);
+              frame_info.pps_last_sec = pps_block.sec;
+              frame_info.pps_have_sec = true;
+            }
+            p.phase_error_ns = pps_block.phase_error_ticks * 100;
+            p.rate_correction_ppm = pps_block.rate_raw * kPpsRateLsbPpm;
+            p.steps = pps_block.steps;
+            p.rmc_fixes = pps_block.rmc_fixes;
+            p.imu_entries = pps_block.imu_entries;
+            p.imu_underrun = pps_block.imu_underrun;
+          }
+          // pps_sensor_time of the sample in IMU slot i, 0 when absent.
+          auto pps_slot_ns = [&](int i) -> int64_t {
+            if (!pps_ok || !frame_info.pps_have_sec || i >= pps_block.imu_entries)
+              return 0;
+            const int c = kPpsImuHeaderCol + 1 + 2 * i;
+            const int w0 = meta_u(c);
+            const uint32_t sub = (static_cast<uint32_t>(w0 & 0xff) << 16) |
+                                 static_cast<uint32_t>(meta_u(c + 1));
+            if (sub >= kPpsTicksPerSec) return 0;
+            return PpsTimeNs(PpsSecondsNear(frame_info.pps_last_sec, w0 >> 8), sub);
+          };
+          auto pps_async_ns = [&](const AsyncImuSample &s) -> int64_t {
+            if (!pps_ok || !frame_info.pps_have_sec || !s.has_pps) return 0;
+            return PpsTimeNs(PpsSecondsNear(frame_info.pps_last_sec, s.pps_sec_lo),
+                             s.pps_sub);
+          };
+
           // prof.imu_samples_per_frame is the MAX slots the layout reserves;
           // the genuine count varies per frame. Walk the slots and accept a
           // sample only while both the timestamp and the temperature stay
@@ -15452,6 +15552,8 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             fs.imu.gyro_y[k] = meta_s(base + 6) * BMI088_GYRO_SEN;
             fs.imu.gyro_z[k] = meta_s(base + 7) * BMI088_GYRO_SEN;
             fs.imu.temperature[k] = temp;
+            // Accepted samples are slots 0..k: slot i has pps entry i.
+            fs.imu.pps_time_ns[k] = pps_slot_ns(i);
             if (async_imu) {
               uint16_t words[7];
               for (int w = 0; w < 7; ++w)
@@ -15478,6 +15580,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                 fs.imu.gyro_y[k] = s[k].gyro[1];
                 fs.imu.gyro_z[k] = s[k].gyro[2];
                 fs.imu.temperature[k] = s[k].temperature;
+                fs.imu.pps_time_ns[k] = pps_async_ns(s[k]);
               }
             }
           }
@@ -15497,6 +15600,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               fs.imu.gyro_y[kept] = fs.imu.gyro_y[k];
               fs.imu.gyro_z[kept] = fs.imu.gyro_z[k];
               fs.imu.temperature[kept] = fs.imu.temperature[k];
+              fs.imu.pps_time_ns[kept] = fs.imu.pps_time_ns[k];
               ++kept;
             }
             valid_samples = kept;
@@ -15550,6 +15654,31 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                            fs.image_timestamp, parse_row_imu ? 0 : 1);
             std::fflush(imu_csv);
           }
+          // CYPERSTEREO_PPS_CSV=path: the pps_sensor_time of every frame
+          // (kind img) and published IMU sample (kind imu), with the device
+          // timestamp it belongs to.
+          static FILE *const pps_csv = [] {
+            const char *path = std::getenv("CYPERSTEREO_PPS_CSV");
+            FILE *f = path ? std::fopen(path, "w") : nullptr;
+            if (f)
+              std::fprintf(f, "kind,frame,device_ts,pps_time_ns,status,"
+                              "phase_error_ns,rate_ppm,steps,rmc_fixes\n");
+            return f;
+          }();
+          if (pps_csv && fs.pps.valid) {
+            const unsigned long long seq = frame_info.frame_seq;
+            std::fprintf(pps_csv, "img,%llu,%.4f,%lld,%d,%d,%.4f,%d,%d\n", seq,
+                         fs.image_timestamp,
+                         static_cast<long long>(fs.pps.image_time_ns),
+                         fs.pps.status, fs.pps.phase_error_ns,
+                         fs.pps.rate_correction_ppm, fs.pps.steps,
+                         fs.pps.rmc_fixes);
+            for (int k = 0; k < valid_samples; ++k)
+              std::fprintf(pps_csv, "imu,%llu,%.4f,%lld,,,,,\n", seq,
+                           fs.imu.imu_timestamp[k],
+                           static_cast<long long>(fs.imu.pps_time_ns[k]));
+            std::fflush(pps_csv);
+          }
           if (valid_samples > 0) frame_info.last_imu_temperature = prev_temp;
           rec.imu_n = valid_samples;
 
@@ -15558,22 +15687,20 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                 (fs.imu.imu_timestamp[valid_samples - 1] -
                  fs.imu.imu_timestamp[0]) /
                 (valid_samples - 1);
-            int rate = frame_info.imu_rate_hz;
-            if (period < kImu800HzEnterPeriodSec)
-              rate = 800;
-            else if (rate != 200 && (rate == 0 || period > kImu800HzLeavePeriodSec))
-              rate = 200;
+            const int rate = ImuRateForPeriod(period, frame_info.imu_rate_hz);
             if (rate != frame_info.imu_rate_hz) {
               std::cout << "[api] IMU rate " << rate << " Hz (mean spacing "
                         << std::fixed << std::setprecision(3) << period * 1000.0
                         << " ms)" << std::endl;
               frame_info.imu_rate_hz = rate;
             }
+            if (async_imu && parse_row_imu) async_imu->SetRowImuRate(rate);
           }
           fs.imu_rate_hz = frame_info.imu_rate_hz;
-          const double imu_gap_threshold_sec = frame_info.imu_rate_hz == 800
-                                                   ? kImuGapThreshold800HzSec
-                                                   : kImuGapThresholdSec;
+          const double imu_gap_threshold_sec =
+              frame_info.imu_rate_hz == 800   ? kImuGapThreshold800HzSec
+              : frame_info.imu_rate_hz == 400 ? kImuGapThreshold400HzSec
+                                              : kImuGapThresholdSec;
 
           for (int i = 0; i < fs.imu.imu_count; ++i) {
             const double ts = fs.imu.imu_timestamp[i];

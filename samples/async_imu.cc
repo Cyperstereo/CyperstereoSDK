@@ -27,8 +27,10 @@ int main(int argc, char **argv) {
       std::cerr << "cannot write " << argv[2] << std::endl;
       return 1;
     }
+    // pps_sec_lo / pps_sub: pps_sensor_time sec[7:0] and 0.1 us ticks
+    // (PPS_GPRMC_IN bitstreams), empty otherwise.
     std::fprintf(csv, "sequence,timestamp,host_time,acc_x,acc_y,acc_z,"
-                      "gyro_x,gyro_y,gyro_z,temperature\n");
+                      "gyro_x,gyro_y,gyro_z,temperature,pps_sec_lo,pps_sub\n");
   }
   std::signal(SIGINT, OnSignal);
 
@@ -58,9 +60,14 @@ int main(int argc, char **argv) {
     if (csv) {
       const double host =
           std::chrono::duration<double>(Clock::now() - t0).count();
-      std::fprintf(csv, "%u,%.4f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.3f\n",
+      std::fprintf(csv, "%u,%.4f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.3f,",
                    s.sequence, s.timestamp, host, s.acc[0], s.acc[1],
                    s.acc[2], s.gyro[0], s.gyro[1], s.gyro[2], s.temperature);
+      if (s.has_pps)
+        std::fprintf(csv, "%u,%u\n", static_cast<unsigned>(s.pps_sec_lo),
+                     static_cast<unsigned>(s.pps_sub));
+      else
+        std::fprintf(csv, ",\n");
     }
   });
 
@@ -76,7 +83,12 @@ int main(int argc, char **argv) {
               << last.acc[0] << "," << last.acc[1] << "," << last.acc[2]
               << ") g  gyro=(" << last.gyro[0] << "," << last.gyro[1] << ","
               << last.gyro[2] << ") rad/s  T=" << std::setprecision(1)
-              << last.temperature << "  lost=" << st.lost
+              << last.temperature;
+    if (last.has_pps)
+      std::cout << "  pps=.." << static_cast<unsigned>(last.pps_sec_lo) << "."
+                << std::setw(7) << std::setfill('0') << last.pps_sub
+                << std::setfill(' ');
+    std::cout << "  lost=" << st.lost
               << " fpga_drops=" << st.fpga_drops
               << " ring_full=" << st.ring_full
               << " bad_hdr=" << st.bad_headers << " polls=" << st.polls

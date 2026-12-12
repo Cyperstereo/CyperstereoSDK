@@ -1,6 +1,7 @@
 #ifndef CYPERSTEREO_SMARTSENS_METADATA_H_
 #define CYPERSTEREO_SMARTSENS_METADATA_H_
 
+#include <cstdint>
 #include <string>
 
 // Platform-neutral SmartSens firmware and metadata description.
@@ -27,6 +28,15 @@ inline int SmartSensCameraCountFromSerial(const std::string &serial_number) {
   if (serial_number[1] == '2') return 2;
   if (serial_number[1] == '6') return 6;
   return 0;
+}
+
+// CYPERSTEREO_CAMERAS=1/2/4/6 overrides the count encoded in the serial, for a
+// unit whose FX3 firmware was replaced with another camera count. 0: none.
+inline int CameraCountOverride() {
+  const char *v = std::getenv("CYPERSTEREO_CAMERAS");
+  if (v == nullptr) return 0;
+  const int n = std::atoi(v);
+  return n == 1 || n == 2 || n == 4 || n == 6 ? n : 0;
 }
 
 inline bool IsSmartSensC1OnlySerial(const std::string &serial_number) {
@@ -480,6 +490,97 @@ inline double SmartSensLineTimeSec(const SmartSensMetadataLayout &layout,
 static constexpr int kSmartSensMaxMetadataCols = kSmartSensImuExtEndCol;
 static_assert(kSmartSensMaxMetadataCols <= 1280,
               "the metadata row must fit the 1280-pixel SC136HGS plane");
+
+// FPGA `define PPS_GPRMC_IN (EZ_CAMERA_LINKER_Params.v): pps_sensor_time, the
+// FPGA clock disciplined by an external 1 Hz PPS (GPIO2) and $xxRMC (GPIO3):
+// UTC seconds since 1970 plus sub / 1e7 (sub in 0.1 us, 0..9999999).  It is
+// captured at the instant of the image timestamp (columns 2..4) and of each
+// IMU sample stamp, and appended to the metadata row:
+//   148      {0xB5, status} (kPpsStatus* bits)
+//   149/150  image sec[31:16], sec[15:0]
+//   151/152  {0x00, sub[23:16]}, sub[15:0]
+//   153      phase error at the last accepted PPS, int16, 0.1 us
+//   154      rate correction, int16, LSB 2^-26 (0.0149 ppm), + = clock sped up
+//   155      {time steps, RMC seconds fixes}, 8-bit counters since reset
+//   1026     {0xB6, underrun seen since reset, n}: n = IMU samples placed in
+//            this row's IMU slots
+//   1027+2i  sample i of those, in slot order: {sec[7:0], sub[23:16]}, sub[15:0]
+// Columns 148..155 are {0xB5, 0} and zeros when no image event was queued for
+// the row.  Older bitstreams have image pixels at these columns, so trust the
+// block only after kPpsConfirmFrames consecutive frames decode.
+static constexpr int kPpsImageCol = 148;
+static constexpr int kPpsImageMarkerHigh = 0xB5;
+static constexpr int kPpsImuHeaderCol = 1026;
+static constexpr int kPpsImuHeaderHigh = 0xB6;
+static constexpr int kPpsMaxMetadataCols =
+    kPpsImuHeaderCol + 1 + 2 * kImuMaxSamplesPerFrame;
+static_assert(kPpsMaxMetadataCols <= 1280,
+              "the pps_sensor_time block must fit the SC136HGS plane");
+static constexpr uint32_t kPpsTicksPerSec = 10000000;
+static constexpr int kPpsConfirmFrames = 3;
+static constexpr double kPpsRateLsbPpm = 1e6 / 67108864.0;  // 2^-26
+
+static constexpr int kPpsStatusSynced = 1 << 0;       // time set from GNSS once
+static constexpr int kPpsStatusLocked = 1 << 1;       // tracking, last PPS good
+static constexpr int kPpsStatusPpsOk = 1 << 2;        // a PPS within 1.5 s
+static constexpr int kPpsStatusRmcOk = 1 << 3;        // a valid RMC within 2 s
+static constexpr int kPpsStatusHoldover = 1 << 4;     // synced, PPS lost
+static constexpr int kPpsStatusRmcMismatch = 1 << 5;  // RMC second differs
+static constexpr int kPpsStatusOutlier = 1 << 6;      // last PPS rejected
+static constexpr int kPpsStatusReacquire = 1 << 7;    // synced, waiting to re-set
+
+struct PpsMetaBlock {
+  bool has_image_time;  // false: no image event was queued for this row
+  int status;
+  uint32_t sec;
+  uint32_t sub;
+  int phase_error_ticks;
+  int rate_raw;
+  int steps;
+  int rmc_fixes;
+  int imu_entries;
+  bool imu_underrun;
+};
+
+// cols148_155 = metadata words 148..155, header = word 1026.
+inline bool DecodePpsMetaBlock(const uint16_t cols148_155[8], uint16_t header,
+                               PpsMetaBlock *b) {
+  const uint16_t *w = cols148_155;
+  if ((w[0] >> 8) != kPpsImageMarkerHigh || (header >> 8) != kPpsImuHeaderHigh ||
+      (w[3] >> 8) != 0)
+    return false;
+  const uint32_t sub = (static_cast<uint32_t>(w[3] & 0xff) << 16) | w[4];
+  const int n = header & 0x7f;
+  if (sub >= kPpsTicksPerSec || n > kImuMaxSamplesPerFrame) return false;
+  b->status = w[0] & 0xff;
+  b->sec = (static_cast<uint32_t>(w[1]) << 16) | w[2];
+  b->sub = sub;
+  b->has_image_time = b->status != 0 || b->sec != 0 || sub != 0;
+  b->phase_error_ticks = static_cast<int16_t>(w[5]);
+  b->rate_raw = static_cast<int16_t>(w[6]);
+  b->steps = w[7] >> 8;
+  b->rmc_fixes = w[7] & 0xff;
+  b->imu_entries = n;
+  b->imu_underrun = (header & 0x80) != 0;
+  return true;
+}
+
+// Exclusive end column of a block whose header reports n IMU entries.
+inline int PpsImuEndCol(int n) { return kPpsImuHeaderCol + 1 + 2 * n; }
+
+// Seconds of an entry that carries only sec[7:0]: the value nearest ref_sec.
+inline uint32_t PpsSecondsNear(uint32_t ref_sec, unsigned sec_lo8) {
+  uint32_t s = (ref_sec & ~0xffu) | (sec_lo8 & 0xffu);
+  const int32_t d = static_cast<int32_t>(s - ref_sec);
+  if (d > 128) s -= 256;
+  else if (d < -128) s += 256;
+  return s;
+}
+
+// pps_sensor_time in ns since 1970 (a double cannot hold 0.1 us at 2^31 s).
+inline int64_t PpsTimeNs(uint32_t sec, uint32_t sub) {
+  return static_cast<int64_t>(sec) * 1000000000 + static_cast<int64_t>(sub) * 100;
+}
 
 // AE marker column (ae_marker_col) = {0xAE, lo}. lo[3:0] = cam4/3/2/1 present.
 // lo[7:4] = per physical sensor C4/C3/C2/C1: the FPGA already applied the
