@@ -245,9 +245,11 @@ inline void ApplyThreadPriority(ThreadRole role, const char* name = "") {
     std::call_once(warned, [rc] {
       std::cerr << "[prio] cannot set real-time priority (" << std::strerror(rc)
                 << "). Grant CAP_SYS_NICE (e.g. `sudo setcap cap_sys_nice+ep "
-                   "<binary>`), run as root, or raise rtprio in "
-                   "/etc/security/limits.conf. Continuing with default "
-                   "scheduling." << std::endl;
+                   "<elf-binary>`), run as root, or raise rtprio in "
+                   "/etc/security/limits.conf (note: Linux AT_SECURE ignores "
+                   "LD_LIBRARY_PATH on cap-enabled binaries; use RPATH or "
+                   "limits.conf rtprio if launching with LD_LIBRARY_PATH). "
+                   "Continuing with default scheduling." << std::endl;
     });
     return;
   }

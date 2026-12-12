@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 
 #include <linux/usb/video.h>
 #include <linux/usbdevice_fs.h>
@@ -37,6 +38,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -210,6 +212,114 @@ static std::string read_serial_number(const std::string &video_device) {
   return serial;
 }
 
+static std::string trim_sysfs_string(std::string s) {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+    s.pop_back();
+  size_t start = 0;
+  while (start < s.size() &&
+         std::isspace(static_cast<unsigned char>(s[start]))) {
+    ++start;
+  }
+  return start == 0 ? s : s.substr(start);
+}
+
+static std::string read_sysfs_line(const std::string &path) {
+  std::ifstream f(path);
+  if (!f) return "";
+  std::string line;
+  std::getline(f, line);
+  return trim_sysfs_string(line);
+}
+
+static std::string read_sysfs_symlink_basename(const std::string &path) {
+  char buf[PATH_MAX];
+  const ssize_t len = ::readlink(path.c_str(), buf, sizeof(buf) - 1);
+  if (len <= 0) return "";
+  buf[len] = '\0';
+  std::string target(buf);
+  const auto slash = target.rfind('/');
+  return slash == std::string::npos ? target : target.substr(slash + 1);
+}
+
+static std::string video_node_from_dev_path(const std::string &dev_path) {
+  const auto slash = dev_path.rfind('/');
+  return slash == std::string::npos ? dev_path : dev_path.substr(slash + 1);
+}
+
+// Host Linux UVC driver & kernel snapshot probed from /sys and uname() once at
+// stream start (no root privileges or external dependencies required).  Lets
+// customers immediately spot stock UVC_URBS=5 starvation, USB 2.0 downgrades,
+// PREEMPT_RT scheduling sensitivity, nodrop=0 silent drops, and slow CMA
+// STREAMON stalls without kernel disassembly or UART hookups.
+struct uvc_host_env {
+  std::string driver;          // e.g. "uvcvideo" or "uvcvideo_256"
+  bool is_builtin = false;     // true when /sys/module/<drv> exists w/o initstate
+  int nodrop = -1;             // 0, 1, or -1 if unknown
+  int urbs_param = -1;         // >0 if kernel exposes urbs/uvc_urbs sysfs param
+  int usb_speed_mbps = -1;     // 5000 (USB3), 480 (USB2), etc., or -1
+  std::string kernel_release;  // utsname.release (e.g. "6.1.99")
+  std::string kernel_version;  // utsname.version (e.g. "#1 SMP PREEMPT_RT ...")
+  bool is_preempt_rt = false;
+
+  bool has_patched_urbs_driver() const {
+    if (urbs_param >= 32) return true;
+    // Out-of-tree replacement modules (e.g. uvcvideo_256, uvcvideo_diag) carry
+    // a distinct USB driver name alongside built-in uvcvideo.
+    return !driver.empty() && driver != "uvcvideo";
+  }
+};
+
+static uvc_host_env probe_uvc_host_env(const std::string &dev_path) {
+  uvc_host_env env;
+  const std::string node = video_node_from_dev_path(dev_path);
+  const std::string sys_base = "/sys/class/video4linux/" + node;
+
+  env.driver = read_sysfs_symlink_basename(sys_base + "/device/driver");
+  if (!env.driver.empty()) {
+    const std::string mod_dir = "/sys/module/" + env.driver;
+    struct stat st;
+    if (stat(mod_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+      const std::string initstate = read_sysfs_line(mod_dir + "/initstate");
+      env.is_builtin = initstate.empty();
+    }
+    const std::string nodrop_s =
+        read_sysfs_line(mod_dir + "/parameters/nodrop");
+    if (!nodrop_s.empty()) {
+      if (nodrop_s == "Y" || nodrop_s == "y")
+        env.nodrop = 1;
+      else if (nodrop_s == "N" || nodrop_s == "n")
+        env.nodrop = 0;
+      else
+        env.nodrop = std::atoi(nodrop_s.c_str());
+    }
+    std::string urbs_s = read_sysfs_line(mod_dir + "/parameters/urbs");
+    if (urbs_s.empty())
+      urbs_s = read_sysfs_line(mod_dir + "/parameters/uvc_urbs");
+    if (!urbs_s.empty()) {
+      const int n = std::atoi(urbs_s.c_str());
+      if (n > 0) env.urbs_param = n;
+    }
+  }
+
+  const std::string speed_s = read_sysfs_line(sys_base + "/device/../speed");
+  if (!speed_s.empty()) {
+    const int sp = std::atoi(speed_s.c_str());
+    if (sp > 0) env.usb_speed_mbps = sp;
+  }
+
+  struct utsname uts;
+  if (uname(&uts) == 0) {
+    env.kernel_release = uts.release;
+    env.kernel_version = uts.version;
+  }
+  const std::string proc_ver = read_sysfs_line("/proc/version");
+  env.is_preempt_rt =
+      (env.kernel_version.find("PREEMPT_RT") != std::string::npos) ||
+      (proc_ver.find("PREEMPT_RT") != std::string::npos);
+
+  return env;
+}
+
 struct buffer {
   void *start;
   size_t length;
@@ -272,6 +382,93 @@ struct device {
   double max_cb_ms = 0;          // worst callback (consumer) time
   double max_frame_gap_ms = 0;   // worst inter-frame arrival gap
   uint64_t diag_frames = 0;
+
+  // --- host UVC driver / kernel environment & frame-gap diagnostics ----------
+  uvc_host_env host_env;
+  bool host_env_logged = false;
+  uint64_t frame_gap_events = 0;
+  diag_clock::time_point last_frame_gap_log_time{};
+  bool urb_starvation_hint_logged = false;
+
+  void log_host_uvc_env(double streamon_ms) {
+    host_env = probe_uvc_host_env(dev_name);
+
+    // Slow STREAMON (>200 ms) happens e.g. when a kernel leaves CONFIG_MIGRATION
+    // unset so dma_alloc_noncontiguous() logs cma_alloc ret: -38 for every URB
+    // after VS_COMMIT_CONTROL, starving FX3 before the first URB is submitted.
+    if (streamon_ms > 200.0) {
+      std::cout << "[uvc-env] WARN VIDIOC_STREAMON took " << streamon_ms
+                << "ms (>200ms) on " << dev_name
+                << " - slow kernel DMA/CMA URB allocation can stall FX3 before "
+                   "the first URB is submitted; check `dmesg | grep -i cma` "
+                   "(CONFIG_MIGRATION unset causes cma_alloc ret: -38)"
+                << std::endl;
+    }
+
+    if (host_env_logged)
+      return;
+    host_env_logged = true;
+
+    const double avg_mbps =
+        (width > 0 && height > 0 && fps > 0)
+            ? (static_cast<double>(width) * static_cast<double>(height) * 2.0 *
+               static_cast<double>(fps)) /
+                  (1024.0 * 1024.0)
+            : 0.0;
+
+    std::cout << "[uvc-env] dev=" << dev_name
+              << " driver=" << (host_env.driver.empty() ? "unknown" : host_env.driver)
+              << (host_env.driver.empty()
+                      ? ""
+                      : (host_env.is_builtin ? " (builtin)" : " (module)"));
+    if (host_env.urbs_param > 0)
+      std::cout << " urbs=" << host_env.urbs_param;
+    if (host_env.nodrop >= 0)
+      std::cout << " nodrop=" << host_env.nodrop;
+    if (host_env.usb_speed_mbps > 0)
+      std::cout << " usb_speed=" << host_env.usb_speed_mbps << "M";
+    if (!host_env.kernel_release.empty()) {
+      std::cout << " kernel=" << host_env.kernel_release
+                << (host_env.is_preempt_rt ? " (PREEMPT_RT)" : "");
+    }
+    if (avg_mbps > 0.0) {
+      std::cout << " stream=" << width << "x" << height << "@" << fps
+                << " (~" << static_cast<int>(std::lround(avg_mbps)) << "MB/s)";
+    }
+    std::cout << " streamon=" << streamon_ms << "ms" << std::endl;
+
+    if (host_env.usb_speed_mbps > 0 && host_env.usb_speed_mbps < 5000 &&
+        avg_mbps > 35.0) {
+      std::cout << "[uvc-env] WARN USB link speed is "
+                << host_env.usb_speed_mbps
+                << "M (USB 2.0) for ~"
+                << static_cast<int>(std::lround(avg_mbps))
+                << " MB/s stream - check USB 3.0 cable/port!" << std::endl;
+    }
+
+    if (avg_mbps >= 80.0 && !host_env.has_patched_urbs_driver()) {
+      std::cout << "[uvc-env] NOTE high-bandwidth stream (~"
+                << static_cast<int>(std::lround(avg_mbps))
+                << " MB/s) on standard '"
+                << (host_env.driver.empty() ? "uvcvideo" : host_env.driver)
+                << "'" << (host_env.is_preempt_rt ? " + PREEMPT_RT" : "")
+                << ": stock Linux UVC_URBS=5 buffers only ~0.5 ms (~140 KB) "
+                   "and drops frames under ISP/encode/IO load. If short frames "
+                   "(missing N*" << slip_payload_bytes
+                << "B), frame gaps, or [fx3-stats] anomaly+ appear, increase "
+                   "kernel UVC_URBS to 64~256 (or install a patched uvcvideo "
+                   "module such as uvcvideo_256.ko)."
+                << std::endl;
+    }
+
+    if (avg_mbps >= 80.0 && host_env.nodrop == 0) {
+      std::cout << "[uvc-env] NOTE uvcvideo.nodrop=0: kernel silently drops "
+                   "short/errored frames before userspace sees them (drops "
+                   "surface only as frame gaps or [fx3-stats] anomaly+). Set "
+                   "uvcvideo.nodrop=1 when diagnosing drops."
+                << std::endl;
+    }
+  }
 
   // --- errored / short frame filter ------------------------------------------
   // With uvcvideo.nodrop=1 the kernel DELIVERS buffers whose USB transfer had
@@ -691,6 +888,7 @@ struct device {
       }
       ++queued;
     }
+    const auto t_streamon = diag_clock::now();
     if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
       std::cout << "[v4l2] light restart: STREAMON failed: "
                 << strerror(errno) << std::endl;
@@ -698,9 +896,14 @@ struct device {
     }
     const auto t2 = diag_clock::now();
     capture_start_time = t2;
+    last_dqbuf_time = {};
+    const double streamon_ms = ms_between(t_streamon, t2);
     std::cout << "[v4l2] light restart: streamoff=" << ms_between(t0, t1)
               << "ms requeue+streamon=" << ms_between(t1, t2) << "ms queued="
               << queued << "/" << buffers.size() << std::endl;
+    if (streamon_ms > 200.0) {
+      log_host_uvc_env(streamon_ms);
+    }
     return true;
   }
   // Log throttling: during a storm (e.g. ~200 zero-length cancelled buffers
@@ -1075,12 +1278,16 @@ struct device {
 
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     for (int i = 0; i < 10; ++i) {
+      const auto streamon_t0 = diag_clock::now();
       if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
         last_start_error = errno;
         sleep_for_milliseconds(100);
       } else {
-        capture_start_time = diag_clock::now();
+        const auto streamon_t1 = diag_clock::now();
+        capture_start_time = streamon_t1;
+        last_dqbuf_time = {};
         is_capturing = true;
+        log_host_uvc_env(ms_between(streamon_t0, streamon_t1));
         return true;
       }
     }
@@ -1094,6 +1301,7 @@ struct device {
     if (!is_capturing)
       return;
     is_capturing = false;
+    last_dqbuf_time = {};
     // Stop streamining
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (xioctl(fd, VIDIOC_STREAMOFF, &type) < 0)
@@ -1278,6 +1486,45 @@ struct device {
         if (last_dqbuf_time.time_since_epoch().count() != 0) {
           const double gap = ms_between(last_dqbuf_time, now);
           if (gap > max_frame_gap_ms) max_frame_gap_ms = gap;
+          // Detect missing frames even when uvcvideo.nodrop=0 (where the kernel
+          // silently discards short/errored frames without surfacing V4L2 errors).
+          if (fps > 0 && capture_start_time.time_since_epoch().count() != 0 &&
+              ms_between(capture_start_time, now) > 1000.0) {
+            const double expected_ms = 1000.0 / static_cast<double>(fps);
+            if (gap > expected_ms * 1.85) {
+              ++frame_gap_events;
+              const long missed = std::max(
+                  1L, static_cast<long>(std::lround(gap / expected_ms)) - 1L);
+              const bool should_log =
+                  frame_gap_events <= 3 ||
+                  last_frame_gap_log_time.time_since_epoch().count() == 0 ||
+                  ms_between(last_frame_gap_log_time, now) >= 30000.0;
+              if (should_log) {
+                last_frame_gap_log_time = now;
+                std::cout << "[v4l2] FRAME GAP detected: gap=" << gap << "ms (~"
+                          << missed << " missed frame"
+                          << (missed > 1 ? "s" : "") << " at " << fps
+                          << "fps)  max_poll_gap=" << max_poll_gap_ms
+                          << "ms  max_cb=" << max_cb_ms
+                          << "ms  total_gap_events=" << frame_gap_events
+                          << std::endl;
+                if (!urb_starvation_hint_logged &&
+                    !host_env.has_patched_urbs_driver() &&
+                    max_poll_gap_ms < 100.0 && max_cb_ms < expected_ms) {
+                  urb_starvation_hint_logged = true;
+                  std::cout
+                      << "[uvc-env] HINT frame drop occurred while userspace "
+                         "poll & callback were healthy -> likely kernel "
+                         "uvcvideo URB starvation (stock Linux UVC_URBS=5 = "
+                         "~0.5 ms buffer). Check `dmesg | grep -iE "
+                         "\"uvc|xhci|cma\"`, test low-load capture-only mode, "
+                         "and increase UVC_URBS to 64~256 (or install "
+                         "uvcvideo_256.ko)."
+                      << std::endl;
+                }
+              }
+            }
+          }
         }
         last_dqbuf_time = now;
         ++diag_frames;
@@ -1322,8 +1569,23 @@ struct device {
                       << "  bytesused=" << buf.bytesused << "/"
                       << full_frame_bytes
                       << "  seq=" << buf.sequence
-                      << "  total_bad=" << bad_frame_count
-                      << "  (metadata tail would be ~32 frames stale)"
+                      << "  total_bad=" << bad_frame_count;
+            if (short_frame && buf.bytesused > 0 &&
+                full_frame_bytes > buf.bytesused) {
+              const uint32_t missing = full_frame_bytes - buf.bytesused;
+              std::cout << "  missing=" << missing << "B";
+              if (slip_payload_bytes > 0 && missing % slip_payload_bytes == 0) {
+                const uint32_t nbufs =
+                    missing / static_cast<uint32_t>(slip_payload_bytes);
+                std::cout << " (" << nbufs << " x FX3 DMA buf";
+                if (!host_env.has_patched_urbs_driver()) {
+                  std::cout << " -> likely host uvcvideo URB starvation if "
+                               "stock UVC_URBS=5!";
+                }
+                std::cout << ")";
+              }
+            }
+            std::cout << "  (metadata tail would be ~32 frames stale)"
                       << std::endl;
           } else {
             ++bad_suppressed;
@@ -1642,8 +1904,21 @@ struct device {
             std::cout << " [watchdog+" << wd << " commit_fail+" << cf
                       << " anomaly+" << an << "]";
             if (an > 0 && wd == 0 && cf == 0) {
-              std::cout << " -> FPGA->FX3 data corruption self-healed "
-                           "(thermal/GPIF side, NOT USB or host)";
+              if (!host_env.has_patched_urbs_driver()) {
+                std::cout << " -> short-frame anomaly self-healed: MOST "
+                             "COMMONLY caused by HOST uvcvideo URB starvation "
+                             "(stock Linux UVC_URBS=5 = ~0.5 ms buffer -> FX3 "
+                             "10-buf DMA ring fills -> GPIF drops 1-2 buffers "
+                             "-> short frame -> anomaly++; verify with idle "
+                             "capture-only mode or raise kernel UVC_URBS to "
+                             "64~256), OR FPGA->FX3 GPIF/thermal corruption if "
+                             "it still reproduces with UVC_URBS>=64";
+              } else {
+                std::cout << " -> short-frame anomaly self-healed (driver="
+                          << host_env.driver
+                          << "): check host USB/xHCI stall under load or "
+                             "FPGA->FX3 GPIF/thermal corruption";
+              }
             } else if (an == 0 && (wd > 0 || cf > 0)) {
               std::cout << " -> producer/consumer stall (host USB drain or "
                            "sensor stall), NOT data corruption";
