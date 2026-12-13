@@ -1,9 +1,9 @@
-Cyperstereo View 3.0 Linux 版（20261128）
+﻿Cyperstereo View 3.0 Linux 版（20261214）
 
-本目录只发布可执行包，不附带源码。
+SDK 304c551c。已交叉编译并检查归档、ELF 和依赖，尚未在 Linux 上实机验证。请整包解压保留权限。
 文件：CyperstereoView-3.0-linux-x86_64-ubuntu16.04-24.04.tar.gz
 
-它能在 Ubuntu 16.04、18.04、20.04、22.04、24.04（x86_64）上直接运行，
+目标平台为 Ubuntu 16.04、18.04、20.04、22.04、24.04（x86_64），
 不需要在目标电脑安装 OpenCV、Python、ROS 或 OpenMVIS，也不用再编译。
 
 1. 拷到目标电脑解压：
