@@ -188,6 +188,17 @@ mkdir imu
 ./capture_image_imu
 ```
 
+### 保存 PPS 传感器时间
+
+- `capture_image_imu` 按 S、使用 `--save-at` 或 `--save-every` 保存彩色图像时，在工作目录追加 `pps_sensor_time.csv`。要连续记录每帧及帧内 IMU，运行 `./capture_image_imu --no-display --pps-csv run.csv`。指定路径后只写该文件。
+- `save_image_imu` 在工作目录自动追加 `pps_sensor_time.csv`，原图像文件名及七列 `imu/imu.csv` 保持不变。Android 在拍照和录制目录中生成同名文件。
+- ROS 1 和 ROS 2 发布 `/pps_sensor_time/image` 和 `/pps_sensor_time/imu`。通过 `_pps_csv:=run.csv` 或 `--ros-args -p pps_csv:=run.csv` 另存文件。
+
+每个同步图像组写一行 `img`，每个 IMU 样本写一行 `imu`。`image_key` 对应 capture 的图片编号、save 和 Android 的图像文件名去掉扩展名、ROS 的帧计数。独立保存的 IMU 行用 `device_ts`（设备秒）关联原始数据，`image_key` 留空。异步写入时按键关联，不要依赖行顺序。每次采集建议使用新目录。SDK 诊断变量 `CYPERSTEREO_PPS_CSV` 采用另一种格式，必须指定不同路径。
+
+`pps_sensor_time_ns` 是传感器的整数纳秒时间，图像对应 SDK 的 `image_timestamp` 采样时刻。无有效时间时该列留空且 `valid=0`。有值但 `synced=0` 表示尚未校准到 UTC。`synced=1` 表示已对时，`locked=1` 表示当前跟踪 PPS。`status` 保存 FPGA 原始状态位。图像与每个 IMU 样本使用各自的时间，状态位来自所属帧。
+
+
 `capture_image_imu`、`save_image_imu` 以及 ROS 1 / ROS 2 节点默认输出 BGR888。在 RK3576 和
 RK3588 上由硬件 ISP 生成。`./capture_image_imu --output-yuv422` 改为输出全范围 UYVY422
 （`CV_8UC2`，字节顺序 `Cb,Y0,Cr,Y1`）。不要把它当作 limited 范围的 YUV 解码。RK3588 上示例

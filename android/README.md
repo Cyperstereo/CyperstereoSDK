@@ -46,9 +46,12 @@ Snapshots and recordings use the `cyper_stream` layout:
 
 ```
 <dir>/cam1..N/<int64(timestamp*10000)>.png|jpg   ISP output; gray for mono units
+<dir>/pps_sensor_time.csv                         image and IMU timestamps in integer nanoseconds
 <dir>/imu/imu.csv                                 t,gx,gy,gz,ax,ay,az (every IMU sample while recording)
 <dir>/gnss/gnss.csv                               one row per new UTC fix
 ```
+
+The PPS file links each successfully written image set to its filename stem. Snapshot rows also include that frame's IMU samples. Recordings include all recorded IMU samples even when the image rate is reduced. Match IMU data by device timestamp. Missing PPS times have an empty field and `valid=0`. Check `synced` before interpreting a value as UTC and `locked` for current PPS tracking.
 
 The sample app writes recordings to `Android/data/com.cyperstereo.view/files/recordings/yyyyMMdd_HHmmss/` and snapshots to `.../files/snapshots/`. Recording runs in a foreground service (`foregroundServiceType="camera"`), so it continues when the activity is closed or the screen turns off.
 

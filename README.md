@@ -197,6 +197,17 @@ mkdir imu
 ./capture_image_imu
 ```
 
+### Recording PPS sensor time
+
+- Saving a color snapshot in `capture_image_imu` (S, `--save-at`, or `--save-every`) appends to `pps_sensor_time.csv`. Use `./capture_image_imu --no-display --pps-csv run.csv` to log every processed frame and its IMU samples to that path instead.
+- `save_image_imu` appends to `pps_sensor_time.csv` in the working directory. Android uses the snapshot or recording directory. Image filenames and the seven-column IMU CSV stay unchanged.
+- Both ROS nodes publish `/pps_sensor_time/image` and `/pps_sensor_time/imu`. Set `_pps_csv:=run.csv` (ROS 1) or `--ros-args -p pps_csv:=run.csv` (ROS 2) to also write a file.
+
+Each `img` row identifies one image set by capture index, filename stem (save and Android), or ROS frame counter. Join independent `imu` rows by `device_ts` in seconds when `image_key` is empty. Asynchronous writers can finish out of order. Use a fresh directory per run and a separate path for the SDK diagnostic variable `CYPERSTEREO_PPS_CSV`.
+
+Read `pps_sensor_time_ns` as integer nanoseconds at the image timestamp or individual IMU sample. Missing times are blank with `valid=0`. Before GNSS synchronization (`synced=0`), valid values are device time, not UTC. The frame flags indicate prior synchronization (`synced`), current PPS tracking (`locked`) and the raw FPGA bit field (`status`).
+
+
 `capture_image_imu`, `save_image_imu` and the ROS 1 / ROS 2 nodes output
 BGR888 by default. On RK3576 and RK3588 this comes from the hardware ISP.
 `./capture_image_imu --output-yuv422` selects packed full-range UYVY422

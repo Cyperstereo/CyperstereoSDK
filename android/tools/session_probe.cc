@@ -124,7 +124,11 @@ int main(int argc, char **argv) {
   // Snapshot writes during the recording are counted in `written` too.
   const bool record_ok = recorded && r.sets > 0 && r.written >= r.sets && r.failed == 0 &&
                          imu_lines > 0 && imu_lines == r.imu_rows && r.error.empty();
-  const bool pass = s.frames > 0 && imu_total > 0 && preview.width > 0 && snapshot_ok &&
+  const size_t pps_lines = CountLines(record_dir + "/pps_sensor_time.csv");
+  const bool pps_ok = pps_lines == 1 + r.sets + imu_lines &&
+                      CountLines(out + "/snapshot/pps_sensor_time.csv") >= 2;
+  std::printf("pps_sensor_time.csv %zu rows including header\n", pps_lines);
+  const bool pass = pps_ok && s.frames > 0 && imu_total > 0 && preview.width > 0 && snapshot_ok &&
                     record_ok && session.error().empty();
   std::printf("%s\n", pass ? "PASS" : "FAIL");
   return pass ? 0 : 1;

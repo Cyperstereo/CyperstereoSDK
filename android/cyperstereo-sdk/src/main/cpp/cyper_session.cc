@@ -22,6 +22,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "camera_output.h"
+#include "pps_sensor_time.h"
 #include "thread_priority.h"
 
 namespace cyperstereo {
@@ -47,10 +48,27 @@ bool MakeDirs(const std::string &path) {
   return MakeDir(path);
 }
 
+// The IMU batches and the two image workers may append to the same file.
+// Never hold the camera or IMU lock while writing. Open per batch so that
+// already queued images retain their original directory across stop/start.
+std::mutex pps_file_mutex;
+template <class Write>
+bool AppendPps(const std::string &dir, const Write &write) {
+  std::lock_guard<std::mutex> lock(pps_file_mutex);
+  PpsCsv csv(dir + "/pps_sensor_time.csv");
+  write(csv);
+  return csv.Flush();
+}
+
 // Bounded image writer; Push never blocks the processing thread.
 class ImageWriter {
  public:
-  using Files = std::vector<std::pair<std::string, cv::Mat>>;
+  struct Files {
+    std::vector<std::pair<std::string, cv::Mat>> images;
+    std::string dir, stamp;
+    PpsSample time{};
+    std::vector<PpsSample> snapshot_imu;
+  };
 
   ImageWriter() {
     for (int i = 0; i < 2; ++i) threads_.emplace_back([this] { Run(); });
@@ -97,7 +115,7 @@ class ImageWriter {
         ++busy_;
       }
       bool ok = true;
-      for (auto &f : files) {
+      for (auto &f : files.images) {
         const bool is_jpg = f.first.size() > 4 &&
             f.first.compare(f.first.size() - 4, 4, ".jpg") == 0;
         try {
@@ -105,6 +123,12 @@ class ImageWriter {
         } catch (const cv::Exception &) {
           ok = false;
         }
+      }
+      if (ok) {
+        ok = AppendPps(files.dir, [&](PpsCsv &csv) {
+          csv.Image(files.stamp, files.time);
+          for (const auto &sample : files.snapshot_imu) csv.Imu(sample);
+        });
       }
       if (ok) ++written_; else ++failed_;
       std::lock_guard<std::mutex> lock(mtx_);
@@ -132,6 +156,8 @@ struct ProcessJob {
   std::array<double, 4> gain{};
   std::array<bool, 4> nr_done{};
   double timestamp = 0;
+  PpsSample time{};
+  std::vector<PpsSample> snapshot_imu;
   int images = 0;
   bool preview = false, snapshot = false, record = false;
   int preview_width = 0, zoom = -1;
@@ -179,7 +205,12 @@ struct Session::Impl {
   PreviewFrame preview;
 
   std::mutex imu_mtx;
-  std::vector<ImuSample> imu, record_imu;
+  struct RecordedImu {
+    ImuSample sample;
+    PpsSample time;
+  };
+  std::vector<ImuSample> imu;
+  std::vector<RecordedImu> record_imu;
   std::atomic<bool> record_imu_active{false};
   double last_imu_ts = -1e300;
 
@@ -194,7 +225,7 @@ struct Session::Impl {
     preview_cv.notify_all();
   }
 
-  void CollectImu(const IMUStreamData &d) {
+  void CollectImu(const IMUStreamData &d, const PpsTimeStreamData &pps) {
     std::lock_guard<std::mutex> lock(imu_mtx);
     const bool rec = record_imu_active;
     for (int i = 0; i < d.imu_count; ++i) {
@@ -204,7 +235,7 @@ struct Session::Impl {
                         d.acc_z[i] * kGravity, d.gyro_x[i], d.gyro_y[i], d.gyro_z[i],
                         d.temperature[i]};
       imu.push_back(s);
-      if (rec) record_imu.push_back(s);
+      if (rec) record_imu.push_back({s, PpsSample::ImuAt(pps, d, i)});
     }
     if (imu.size() > 20000) imu.erase(imu.begin(), imu.end() - 20000);
   }
@@ -237,7 +268,8 @@ struct Session::Impl {
     double last_record_ts = -1e9;
     bool record_retry = false;
     std::string last_gnss_time;
-    std::vector<ImuSample> rows;
+    std::vector<RecordedImu> rows;
+    std::string imu_dir;
     auto write_imu = [&] {
       if (!imu_csv) return;
       {
@@ -245,9 +277,15 @@ struct Session::Impl {
         rows.swap(record_imu);
         record_imu.clear();
       }
-      for (const ImuSample &r : rows)
+      for (const auto &row : rows) {
+        const auto &r = row.sample;
         std::fprintf(imu_csv, "%.4f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n", r.t, r.gx, r.gy, r.gz,
                      r.ax, r.ay, r.az);
+      }
+      if (!rows.empty() && !AppendPps(imu_dir, [&](PpsCsv &csv) {
+            for (const auto &row : rows) csv.Imu(row.time);
+          }))
+        StopRecordingWithError("cannot write " + imu_dir + "/pps_sensor_time.csv");
       imu_rows += rows.size();
       rows.clear();
     };
@@ -291,6 +329,7 @@ struct Session::Impl {
         capture_count = 0;
         record_retry = false;
         last_gnss_time.clear();
+        imu_dir = rec_dir;
         imu_csv = std::fopen((rec_dir + "/imu/imu.csv").c_str(), "a");
         gnss_csv = std::fopen((rec_dir + "/gnss/gnss.csv").c_str(), "a");
         if (!imu_csv || !gnss_csv) {
@@ -351,6 +390,12 @@ struct Session::Impl {
             job.nr_done[i] = fs.fpga_bayer_nr[i];
           }
           job.timestamp = fs.image_timestamp;
+          job.time = PpsSample::Image(fs.pps, fs.image_timestamp);
+          job.snapshot_imu.clear();
+          if (snapshot) {
+            for (int i = 0; i < fs.imu.imu_count; ++i)
+              job.snapshot_imu.push_back(PpsSample::ImuAt(fs.pps, fs.imu, i));
+          }
           job.images = images;
           job.preview = preview_due;
           job.snapshot = snapshot;
@@ -446,7 +491,7 @@ struct Session::Impl {
     const std::string stamp = std::to_string(static_cast<int64_t>(job.timestamp * 10000));
     if (job.snapshot) {
       std::string result;
-      const bool ok = Save(shown, n, job.snapshot_dir, job.snapshot_format, stamp, &result);
+      const bool ok = Save(shown, n, job.snapshot_dir, job.snapshot_format, stamp, true, &result);
       std::lock_guard<std::mutex> lock(state_mtx);
       snapshot_done = true;
       snapshot_ok = ok;
@@ -454,7 +499,7 @@ struct Session::Impl {
     }
     if (job.record) {
       std::string result;
-      if (Save(shown, n, job.record_dir, job.record_format, stamp, &result)) ++record_sets;
+      if (Save(shown, n, job.record_dir, job.record_format, stamp, false, &result)) ++record_sets;
       else ++record_dropped;
     }
     if (job.preview) Publish(shown, n, sequence);
@@ -462,8 +507,12 @@ struct Session::Impl {
 
   // Queues one frame set; *result is the stamp or the reason it was not queued.
   bool Save(const cv::Mat *const shown[4], int n, const std::string &dir,
-            const std::string &format, const std::string &stamp, std::string *result) {
+            const std::string &format, const std::string &stamp, bool snapshot, std::string *result) {
     ImageWriter::Files files;
+    files.dir = dir;
+    files.stamp = stamp;
+    files.time = job.time;
+    if (snapshot) files.snapshot_imu = job.snapshot_imu;
     for (int i = 0; i < n; ++i) {
       const std::string sub = dir + "/cam" + std::to_string(i + 1);
       if (!MakeDirs(sub)) {
@@ -473,7 +522,7 @@ struct Session::Impl {
       cv::Mat image;
       if (mono) cv::cvtColor(*shown[i], image, cv::COLOR_BGR2GRAY);
       else image = shown[i]->clone();
-      files.emplace_back(sub + "/" + stamp + "." + format, image);
+      files.images.emplace_back(sub + "/" + stamp + "." + format, image);
     }
     if (!writer.Push(std::move(files))) {
       *result = "write queue full (storage too slow)";
@@ -555,7 +604,7 @@ void Session::Start() {
                        [p](const void *data, std::function<void()> continuation) {
                          SetStreamData(p->frame_info, data, continuation);
                          std::lock_guard<std::mutex> lock(p->frame_info.mtx);
-                         p->CollectImu(p->frame_info.framestream.imu);
+                         p->CollectImu(p->frame_info.framestream.imu, p->frame_info.framestream.pps);
                        });
   uvc::start_streaming(*d.device, 0);
   d.streaming = true;

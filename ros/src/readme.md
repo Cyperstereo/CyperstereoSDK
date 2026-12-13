@@ -35,3 +35,11 @@ capture/ROS 本来就用 RAW 缓冲交换，因此无需复制 save 程序专用
 只关闭小核协作可设置 `CYPERSTEREO_FAST_BIG_LITTLE=0`。
 
 构建前请先加载已安装的 ROS1 环境（setup.bash），再运行上述 catkin_make 命令。
+
+## PPS 传感器时间
+
+```bash
+rosrun CyperstereoRos capture_image_imu _pps_csv:=/tmp/pps_sensor_time.csv
+```
+
+省略参数时不写 CSV。有效的图像组与 IMU 样本会分别发布到 `/pps_sensor_time/image`、`/pps_sensor_time/imu`（`sensor_msgs/TimeReference`），可随原话题录包。`header.stamp` 保持原图像或 IMU 设备时间，`time_ref` 为对应 PPS 时间。`source` 的后缀 `unsynced`、`synced`、`locked` 分别表示未对时、已对时但未锁定、已对时并锁定。无有效时间时不发布对应消息，CSV 仍记录 `valid=0`。

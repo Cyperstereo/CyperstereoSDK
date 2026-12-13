@@ -11,6 +11,7 @@
 #include <string>
 #include <stdio.h>
 #include <sensor_msgs/Imu.h>
+#include <sensor_msgs/TimeReference.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <sensor_msgs/Temperature.h>
 #include <sensor_msgs/Image.h>
@@ -24,6 +25,7 @@
 #include <opencv2/opencv.hpp>
 #include "../../src/usb/uvc/camera_output.h"
 #include "../../src/usb/uvc/six_camera_isp.h"
+#include "../../src/usb/uvc/pps_sensor_time.h"
 #include "../../src/lidar/livox_recorder.h"
 using namespace std;
 
@@ -116,6 +118,20 @@ int main(int argc, char *argv[]) {
     temperature_pub[i] = nh.advertise<sensor_msgs::Temperature>(
         "/cam" + std::to_string(i) + "/temperature", 10);
   }
+  auto pps_image = nh.advertise<sensor_msgs::TimeReference>("pps_sensor_time/image", 100);
+  auto pps_imu = nh.advertise<sensor_msgs::TimeReference>("pps_sensor_time/imu", 1000);
+  auto publish_pps = [](const ros::Publisher &pub, const std_msgs::Header &header,
+                        const PpsSample &sample) {
+    if (!sample.valid) return;
+    sensor_msgs::TimeReference ref;
+    ref.header = header;
+    ref.time_ref.fromNSec(sample.ns);
+    ref.source = sample.Source();
+    pub.publish(ref);
+  };
+  std::string pps_path;
+  ros::NodeHandle("~").param<std::string>("pps_csv", pps_path, "");
+  PpsCsv pps_csv(pps_path);
   ros::Publisher IMU_pub = nh.advertise<sensor_msgs::Imu>("imu0", 1000);
   ros::Publisher lidar_pub = nh.advertise<sensor_msgs::PointCloud2>("/lidar/points", 100);
   ros::Publisher lidar_imu_pub = nh.advertise<sensor_msgs::Imu>("/lidar/imu", 1000);
@@ -212,6 +228,8 @@ int main(int argc, char *argv[]) {
     std::array<double, 2> c56_gain{{1.0, 1.0}}, c56_temperature{};
     bool c56_valid = false;
     cyperstereo::IMUStreamData imu_data{};
+    PpsTimeStreamData pps{};
+    uint64_t frame_seq;
 
     {
       std::lock_guard<std::mutex> lock(frame_info.mtx);
@@ -240,6 +258,8 @@ int main(int argc, char *argv[]) {
         c56_temperature[i] = frame_info.framestream.c56_camera_temperature[i];
       }
       imu_data = frame_info.framestream.imu;
+      pps = frame_info.framestream.pps;
+      frame_seq = frame_info.frame_seq;
     }
     lidar.NoteCameraTime(image_timestamp);
 
@@ -330,6 +350,12 @@ int main(int argc, char *argv[]) {
       messages[i]->header.frame_id = "cam" + std::to_string(i);
     }
 
+    if (messages[0])
+      publish_pps(pps_image, messages[0]->header, PpsSample::Image(pps, image_timestamp));
+    if (!pps_path.empty() && !pps_csv.Frame(std::to_string(frame_seq), image_timestamp, pps, imu_data)) {
+      ROS_ERROR("Cannot write PPS CSV: %s", pps_path.c_str());
+      pps_path.clear();
+    }
     ROS_DEBUG("image_timestamp %.6f", image_timestamp);
     for (int i = 0; i < imu_data.imu_count; ++i) {
         double imu_timestamp = imu_data.imu_timestamp[i];
@@ -357,6 +383,7 @@ int main(int argc, char *argv[]) {
         imu_msg.angular_velocity.y = gyro_y; 
         imu_msg.angular_velocity.z = gyro_z;
 
+        publish_pps(pps_imu, imu_msg.header, PpsSample::ImuAt(pps, imu_data, i));
         IMU_pub.publish(imu_msg);
     }
     for (int i = 0; i < output_cameras; ++i) {
