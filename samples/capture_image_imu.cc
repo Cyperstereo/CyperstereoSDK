@@ -26,6 +26,7 @@
 #include <opencv2/imgproc/imgproc.hpp>
 #include <mutex>
 #include "../src/usb/uvc/six_camera_isp.h"
+#include "../src/usb/uvc/pps_sensor_time.h"
 #include "../src/usb/uvc/tic_toc.h"
 #include "../src/usb/uvc/thread_priority.h"
 #include "../src/lidar/livox_recorder.h"
@@ -440,6 +441,7 @@ static int run(int argc, char *argv[]) {
   // color_imageN_<frame>.png to the working directory in either mode.
   // --save-at N does the same automatically at frames N and N+1.
   bool show_raw = false;
+  std::string pps_path;
   long save_at = -1;
   long max_frames = -1;
   long save_every = 0;
@@ -463,6 +465,8 @@ static int run(int argc, char *argv[]) {
       show_preview = false;
     else if (arg == "--show-raw")
       show_raw = true;
+    else if (arg == "--pps-csv" && i + 1 < argc)
+      pps_path = argv[++i];
     else if (arg == "--save-at" && i + 1 < argc)
       save_at = std::strtol(argv[++i], nullptr, 10);
     else if (arg == "--frames" && i + 1 < argc)
@@ -734,6 +738,9 @@ static int run(int argc, char *argv[]) {
   // Reuse one formatting buffer; constructing iostream/locale state on every
   // frame would replace stdout overhead with allocator/locale overhead.
   std::ostringstream capture_log;
+  // Without --pps-csv only snapshots are logged, including remote saves.
+  PpsCsv continuous_pps(pps_path);
+  bool pps_error = false;
   
   while (!g_stop_requested) {
     std::unique_lock<std::mutex> frame_lock(frame_info.mtx);
@@ -759,6 +766,7 @@ static int run(int argc, char *argv[]) {
     bool ar0234_fpga_oriented = false;
     uint32_t software_version = 0;
     cyperstereo::IMUStreamData imu_data{};
+    PpsTimeStreamData pps{};
     cyperstereo::GNSSStreamData gnss_data{};
 
     {
@@ -795,12 +803,18 @@ static int run(int argc, char *argv[]) {
         }
       }
       imu_data = frame_info.framestream.imu;
+      pps = frame_info.framestream.pps;
       gnss_data = frame_info.framestream.gnss;
       frame_info.frame = nullptr;
     }
     frame_lock.unlock();
     frame_info.con.notify_all();
     lidar.NoteCameraTime(image_timestamp);
+    if (!pps_path.empty() && !pps_error &&
+        !continuous_pps.Frame(std::to_string(count), image_timestamp, pps, imu_data)) {
+      std::cerr << "[capture] cannot write " << pps_path << std::endl;
+      pps_error = true;
+    }
     if (is_smartsens) {
       const cv::Mat *raw_planes[4] = {
           &left_image, &right_image, &left_front_image, &right_front_image};
@@ -1103,6 +1117,13 @@ static int run(int argc, char *argv[]) {
             cv::imwrite("raw_" + tag + ".png", *raw_images[i]);
             cv::imwrite("color_" + tag + ".png", *display_images[i]);
           }
+          if (pps_path.empty()) {
+            PpsCsv pps_csv("pps_sensor_time.csv");
+            if (!pps_csv.Frame(std::to_string(count), image_timestamp, pps, imu_data)) {
+              std::cerr << "[save] pps_sensor_time.csv write failed" << std::endl;
+              pps_error = true;
+            }
+          }
           if (raw_telemetry.valid) {
             std::ofstream telemetry_file("telemetry_" + std::to_string(count) + ".csv");
             WriteRawTelemetryCsv(telemetry_file, raw_telemetry);
@@ -1174,7 +1195,7 @@ static int run(int argc, char *argv[]) {
   if (show_preview)
     cv::destroyAllWindows();
 
-  return 0;
+  return pps_error ? 1 : 0;
 }
 
 int main(int argc, char *argv[]) {

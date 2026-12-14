@@ -22,11 +22,13 @@
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "sensor_msgs/msg/imu.hpp"
+#include "sensor_msgs/msg/time_reference.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/msg/temperature.hpp"
 
 #include "../../../../src/usb/uvc/camera_output.h"
 #include "../../../../src/usb/uvc/six_camera_isp.h"
+#include "../../../../src/usb/uvc/pps_sensor_time.h"
 #include "../../../../src/lidar/livox_recorder.h"
 
 const double g = 9.7887;
@@ -101,6 +103,7 @@ public:
         lidar_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("/lidar/points", 100);
         lidar_imu_pub = this->create_publisher<sensor_msgs::msg::Imu>("/lidar/imu", 1000);
         this->declare_parameter<bool>("save_lidar", false);
+        this->declare_parameter<std::string>("pps_csv", "");
         for (int i = 0; i < 6; ++i)
             temperature_pub[i] = this->create_publisher<sensor_msgs::msg::Temperature>(
                 "/cam" + std::to_string(i) + "/temperature", 10);
@@ -207,6 +210,22 @@ public:
             !FastEnvTruthy("CYPERSTEREO_DISABLE_SIX_CAMERA_ISP");
         bool six_announced = false;
 
+        using TimeRef = sensor_msgs::msg::TimeReference;
+        auto pps_image = this->create_publisher<TimeRef>("/pps_sensor_time/image", 100);
+        auto pps_imu = this->create_publisher<TimeRef>("/pps_sensor_time/imu", 1000);
+        auto publish_pps = [](const rclcpp::Publisher<TimeRef>::SharedPtr &pub,
+                              const std_msgs::msg::Header &header, const PpsSample &sample) {
+            if (!sample.valid) return;
+            // builtin_interfaces/Time uses signed 32-bit seconds.
+            if (sample.ns / 1000000000LL > INT32_MAX) return;
+            TimeRef ref;
+            ref.header = header;
+            ref.time_ref = rclcpp::Time(sample.ns);
+            ref.source = sample.Source();
+            pub->publish(ref);
+        };
+        std::string pps_path = this->get_parameter("pps_csv").as_string();
+        PpsCsv pps_csv(pps_path);
         while (is_running_ && rclcpp::ok())
         {
             if (!WaitForCameraFrame(frame_info, [this] { return is_running_ && rclcpp::ok(); })) break;
@@ -222,6 +241,8 @@ public:
             std::array<double, 2> c56_gain{{1.0, 1.0}}, c56_temperature{};
             bool c56_valid = false;
             cyperstereo::IMUStreamData imu_data{};
+            PpsTimeStreamData pps{};
+            uint64_t frame_seq;
 
             {
                 std::lock_guard<std::mutex> lock(frame_info.mtx);
@@ -250,6 +271,8 @@ public:
                     c56_temperature[i] = frame_info.framestream.c56_camera_temperature[i];
                 }
                 imu_data = frame_info.framestream.imu;
+                pps = frame_info.framestream.pps;
+                frame_seq = frame_info.frame_seq;
             }
             lidar.NoteCameraTime(image_timestamp);
 
@@ -353,6 +376,12 @@ public:
                 msg[i].header.frame_id = "cam" + std::to_string(i);
             }
 
+            publish_pps(pps_image, msg[0].header, PpsSample::Image(pps, image_timestamp));
+            if (!pps_path.empty() &&
+                !pps_csv.Frame(std::to_string(frame_seq), image_timestamp, pps, imu_data)) {
+                RCLCPP_ERROR(this->get_logger(), "Cannot write PPS CSV: %s", pps_path.c_str());
+                pps_path.clear();
+            }
             RCLCPP_DEBUG(this->get_logger(), "image_timestamp %.6f", image_timestamp);
             
             for (int i = 0; i < imu_data.imu_count; ++i)
@@ -382,6 +411,7 @@ public:
                 imu_msg.angular_velocity.y = gyro_y;
                 imu_msg.angular_velocity.z = gyro_z;
 
+                publish_pps(pps_imu, imu_msg.header, PpsSample::ImuAt(pps, imu_data, i));
                 imu_pub->publish(imu_msg);
             }
 

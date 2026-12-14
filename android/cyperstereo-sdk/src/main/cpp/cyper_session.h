@@ -4,6 +4,7 @@
 //
 // Recordings use the cyper_stream layout:
 //   <dir>/camN/<image_timestamp * 10000>.<png|jpg>   ISP output per plane
+//   <dir>/pps_sensor_time.csv   image + IMU clock mapping (also for snapshots)
 //   <dir>/imu/imu.csv     t,gx,gy,gz,ax,ay,az   (s, rad/s, m/s^2)
 //   <dir>/gnss/gnss.csv   t,utc,lat,lon,alt,fix,sats,geoid,velocity,heading,hdop,vdop,pdop
 #ifndef CYPERSTEREO_ANDROID_CYPER_SESSION_H_

@@ -32,6 +32,7 @@
 #endif
 #include "../src/usb/uvc/camera_output.h"
 #include "../src/usb/uvc/six_camera_isp.h"
+#include "../src/usb/uvc/pps_sensor_time.h"
 #include "../src/usb/uvc/hdr_isp.h"
 #include "../src/usb/uvc/tic_toc.h"
 #include "../src/usb/uvc/thread_priority.h"
@@ -42,9 +43,13 @@ const double g = 9.7887;
 
 CYPERSTEREO_USE_NAMESPACE
 
-std::queue<std::pair<double, std::array<double, 6>> > IMU;
+struct ImuRecord {
+  PpsSample time;
+  std::array<double, 6> values;
+};
+std::queue<ImuRecord> IMU;
 struct ImageRecord {
-  double timestamp;
+  PpsSample time;
   uint32_t hardware_version;
   uint32_t software_version;
   std::array<double, 4> camera_gain{};
@@ -80,9 +85,10 @@ bool capture_finished = false;  // guarded by m_buf
 static bool g_six_image = false;
 static volatile std::sig_atomic_t stop_requested = 0;
 extern "C" void save_stop_handler(int) { stop_requested = 1; }
-void GetData(std::queue<std::pair<double, std::array<double, 6>> > &imu_data, std::queue<ImageRecord> &image_data, std::queue<GnssRecord> &gnss_data);
+void GetData(std::queue<ImuRecord> &imu_data, std::queue<ImageRecord> &image_data, std::queue<GnssRecord> &gnss_data);
 void DataFlow();
-void InputIMAGE(const double timestamp, uint32_t hardware_version,
+bool pps_error = false;  // read by main only after joining DataFlow
+void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
                 uint32_t software_version,
                 const std::array<double, 4> &camera_gain,
                 const std::array<double, 2> &c56_gain,
@@ -90,7 +96,7 @@ void InputIMAGE(const double timestamp, uint32_t hardware_version,
                  const RawTelemetrySnapshot &raw_telemetry,
                 int process_cameras,
                 std::vector<cv::Mat>& images);
-void InputIMU(const double timestamp, double gyro_x, double gyro_y, double gyro_z, double acc_x, double acc_y, double acc_z);
+void InputIMU(const PpsSample &time, double gyro_x, double gyro_y, double gyro_z, double acc_x, double acc_y, double acc_z);
 void InputGNSS(const cyperstereo::GNSSStreamData &gnss);
 
 int main(int argc, char *argv[]) {
@@ -196,6 +202,7 @@ int main(int argc, char *argv[]) {
     std::array<double, 2> c56_gain{};
     std::array<bool, 4> fpga_bayer_nr{};
     cyperstereo::IMUStreamData imu_data{};
+    PpsTimeStreamData pps{};
     cyperstereo::GNSSStreamData gnss_data{};
 
     {
@@ -220,6 +227,7 @@ int main(int argc, char *argv[]) {
           c56_gain[c] = frame_info.framestream.c56_camera_gain[c];
       }
       imu_data = frame_info.framestream.imu;
+      pps = frame_info.framestream.pps;
       gnss_data = frame_info.framestream.gnss;
     }
     lidar.NoteCameraTime(image_timestamp);
@@ -232,7 +240,7 @@ int main(int argc, char *argv[]) {
       images.push_back(left_front_image);
     if (process_cameras >= 4)
       images.push_back(right_front_image);
-    InputIMAGE(image_timestamp, hardware_version, software_version,
+    InputIMAGE(PpsSample::Image(pps, image_timestamp), hardware_version, software_version,
                camera_gain, c56_gain, fpga_bayer_nr, raw_telemetry, process_cameras,
                images);
     // Selected AR0234 planes now belong to the save queue. Give capture the
@@ -243,7 +251,7 @@ int main(int argc, char *argv[]) {
     if (process_cameras >= 3) cv::swap(left_front_image, images[2]);
     if (process_cameras >= 4) cv::swap(right_front_image, images[3]);
     for (int i = 0; i < imu_data.imu_count; ++i) {
-      InputIMU(imu_data.imu_timestamp[i], imu_data.gyro_x[i], imu_data.gyro_y[i],
+      InputIMU(PpsSample::ImuAt(pps, imu_data, i), imu_data.gyro_x[i], imu_data.gyro_y[i],
                imu_data.gyro_z[i], imu_data.acc_x[i], imu_data.acc_y[i],
                imu_data.acc_z[i]);
     }
@@ -263,13 +271,13 @@ int main(int argc, char *argv[]) {
   con.notify_one();
   data_flow.join();  // drain queued images/IMU before exiting
   
-  return 0;
+  return pps_error ? 1 : 0;
 }
 
-void InputIMU(const double timestamp, double gyro_x, double gyro_y, double gyro_z, double acc_x, double acc_y, double acc_z) {
+void InputIMU(const PpsSample &time, double gyro_x, double gyro_y, double gyro_z, double acc_x, double acc_y, double acc_z) {
     m_buf.lock();
     std::array<double, 6> imu_data{gyro_x, gyro_y, gyro_z, acc_x, acc_y, acc_z};
-    IMU.push(make_pair(timestamp, imu_data));
+    IMU.push({time, imu_data});
     m_buf.unlock();
     con.notify_one();
 }
@@ -295,7 +303,7 @@ void InputGNSS(const cyperstereo::GNSSStreamData &gnss) {
 }
 
 
-void InputIMAGE(const double timestamp, uint32_t hardware_version,
+void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
                  uint32_t software_version,
                  const std::array<double, 4> &camera_gain,
                  const std::array<double, 2> &c56_gain,
@@ -315,7 +323,7 @@ void InputIMAGE(const double timestamp, uint32_t hardware_version,
     const int interval = bayer && one_ok ? 1 : (two_ok ? 3 : 0);
     if (interval == 0 || capture_count++ % interval != 0) return;
     ImageRecord record{
-        timestamp, hardware_version, software_version, camera_gain,
+        time, hardware_version, software_version, camera_gain,
         c56_gain, process_cameras, {}, fpga_bayer_nr, raw_telemetry};
     record.recycle_raw = IsAr0234FamilyHardware(static_cast<int>(hardware_version)) &&
         !FastEnvTruthy("CYPERSTEREO_SAVE_COPY_RAW");
@@ -379,8 +387,9 @@ void DataFlow() {
               << FastBalancedDemosaicName()
               << " saturation=" << IspSaturation() << std::endl;
   }
+  PpsCsv pps_csv("pps_sensor_time.csv");
   while (true) {
-      std::queue<std::pair<double, std::array<double, 6>> > imu_data;
+      std::queue<ImuRecord> imu_data;
       std::queue<ImageRecord> image_data;
       std::queue<GnssRecord> gnss_data;
       std::unique_lock<std::mutex> lk(m_buf);
@@ -390,13 +399,13 @@ void DataFlow() {
       if (capture_finished && imu_data.empty() && image_data.empty() && gnss_data.empty()) break;
       lk.unlock();
       while (!imu_data.empty()) {
-        double imu_timestamp = imu_data.front().first;
-        double gyro_x = imu_data.front().second[0];
-        double gyro_y = imu_data.front().second[1];
-        double gyro_z = imu_data.front().second[2];
-        double acc_x = imu_data.front().second[3];
-        double acc_y = imu_data.front().second[4];
-        double acc_z = imu_data.front().second[5];
+        double imu_timestamp = imu_data.front().time.device_ts;
+        double gyro_x = imu_data.front().values[0];
+        double gyro_y = imu_data.front().values[1];
+        double gyro_z = imu_data.front().values[2];
+        double acc_x = imu_data.front().values[3];
+        double acc_y = imu_data.front().values[4];
+        double acc_z = imu_data.front().values[5];
         std::cout.setf(std::ios::fixed, std::ios::floatfield);
         std::cout.precision(6);
        // std::cout << "imu_timestamp " << imu_timestamp << " " << gyro_x << " "<< gyro_y << " "<< gyro_z << " " << acc_x << " "<< acc_y << " " << acc_z << std::endl;
@@ -412,6 +421,7 @@ void DataFlow() {
             << acc_y * g << ","
             << acc_z * g
             << std::endl;
+        if (foutC) pps_csv.Imu(imu_data.front().time);
         foutC.close();
         imu_data.pop();
       }
@@ -439,7 +449,9 @@ void DataFlow() {
       }
       while (!image_data.empty()) {
         const ImageRecord &record = image_data.front();
-        double image_timestamp = record.timestamp;
+        const std::string image_key = std::to_string(
+            static_cast<int64_t>(record.time.device_ts * 10000));
+        const std::string image_name = image_key + ".png";
         const std::vector<cv::Mat> &imgs = record.images;
         const size_t n = imgs.size();
         // SC136HGS S0/S1/S2 and AR0234: RAW Bayer -> white balance + demosaic, save as
@@ -500,6 +512,7 @@ void DataFlow() {
                     << half_dirs[2] << " " << half_dirs[3] << ")" << std::endl;
           half_res_announced = true;
         }
+        bool saved = false;
         if (is_bayer && one_ok) {
           {  // The producer has already selected the frame.
             cv::Mat left_image = imgs[0];
@@ -508,7 +521,6 @@ void DataFlow() {
             cv::Mat right_front_image = four_ok ? imgs[3] : cv::Mat{};
             
             // Run the selected ISP pipeline; fast-balanced is the default.
-            const std::string image_name = std::to_string(static_cast<int64_t>(image_timestamp * 10000)) + ".png";
             cv::Mat *raws[4] = {&left_image, &right_image,
                                &left_front_image, &right_front_image};
             cv::Mat *colors[4] = {&left_color, &right_color,
@@ -580,7 +592,7 @@ void DataFlow() {
                 cv::imwrite("./cam3/" + image_name, left_front_color);
               });
             }
-            cv::imwrite("./cam1/" + image_name, left_color);
+            saved = cv::imwrite("./cam1/" + image_name, left_color);
             if (t2.joinable()) t2.join();
             for (auto &t : th)
               if (t.joinable()) t.join();
@@ -590,12 +602,13 @@ void DataFlow() {
         } else if (two_ok) {
           {  // The producer has already selected the frame.
             // MT9V034 is monochrome: save the two raw planes directly.
-            const std::string image_name = std::to_string(static_cast<int64_t>(image_timestamp * 10000)) + ".png";
-            cv::imwrite("./cam1/" + image_name, imgs[0]);
+            saved = cv::imwrite("./cam1/" + image_name, imgs[0]);
             cv::imwrite("./cam2/" + image_name, imgs[1]);
           }
 
         }
+        if (saved)
+          pps_csv.Image(image_key, record.time);
         // All ISP workers and PNG writers have joined before recycling.
         if (record.recycle_raw) {
           std::lock_guard<std::mutex> lock(m_buf);
@@ -604,10 +617,14 @@ void DataFlow() {
         }
         image_data.pop();
       }
+      if (!pps_error && !pps_csv.Flush()) {
+        pps_error = true;
+        std::cerr << "[save] pps_sensor_time.csv write failed" << std::endl;
+      }
   }
 }
 
-void GetData(std::queue<std::pair<double, std::array<double, 6>> > &imu_data, std::queue<ImageRecord> &image_data, std::queue<GnssRecord> &gnss_data) {
+void GetData(std::queue<ImuRecord> &imu_data, std::queue<ImageRecord> &image_data, std::queue<GnssRecord> &gnss_data) {
   imu_data.swap(IMU);
   image_data.swap(IMAGE);
   gnss_data.swap(GNSS);
