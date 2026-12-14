@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +34,11 @@ jobs:
           mkdir Payload
           cp -R "$RUNNER_TEMP/ipad/Build/Products/Release-iphoneos/Cyperstereo.app" Payload/
           plutil -lint Payload/Cyperstereo.app/Info.plist
+          plist=Payload/Cyperstereo.app/Info.plist
+          test "$(plutil -extract UIDeviceFamily.0 raw "$plist")" = 2
+          ! plutil -extract UIDeviceFamily.1 raw "$plist" >/dev/null 2>&1 || exit 1
+          plutil -extract NSCameraUsageDescription raw "$plist"
+          ! plutil -extract NSLocalNetworkUsageDescription raw "$plist" >/dev/null 2>&1 || exit 1
           lipo -verify_arch arm64 Payload/Cyperstereo.app/Cyperstereo
           zip -qry Cyperstereo-iPad-unsigned.ipa Payload
           shasum -a 256 Cyperstereo-iPad-unsigned.ipa > SHA256SUMS.txt
