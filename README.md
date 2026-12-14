@@ -1,5 +1,7 @@
 English | [简体中文](README.zh-CN.md)
 
+[USB capture and recording for USB-C iPad](ios/README.md) · Requires native packed camera frames.
+
 # Documentations
 guide doc and data spec.
 * zh-Hans: [![](https://img.shields.io/badge/Download-HTML-blue.svg?style=flat)](https://readthedocs.org/projects/cyperstereo-sdk-docs-zh-cn/downloads/htmlzip/latest/) [![](https://img.shields.io/badge/Online-HTML-blue.svg?style=flat)](https://cyperstereo-sdk-docs-zh-cn.readthedocs.io/zh-cn/latest/)
