@@ -2,6 +2,7 @@
 #define CYPERSTEREO_SMARTSENS_METADATA_H_
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 // Platform-neutral SmartSens firmware and metadata description.
@@ -12,9 +13,9 @@
 namespace cyperstereo {
 
 // Cyperstereo SmartSens serials encode the SKU in character 1:
-// S0xxxxxx=quad (C1/C2/C4/C3), S6xxxxxx=six-image,
+// S0xxxxxx=quad (C1/C2/C4/C3), S5xxxxx=first five of six, S6xxxxx=six-image,
 // S1xxxxxx=mono color (process C1 only), S2xxxxxx=stereo (C1/C2).
-// S0 and S6 share the four-lane 2560x1024 transport and the same metadata
+// S0, S5 and S6 share the four-lane 2560x1024 transport and the same metadata
 // column 0 (02 default board, 04 V1.6), so the serial alone selects the
 // lane layout. The FX3 transport may still carry unused lanes for S1;
 // consumers must skip those planes. Return 0 for another family/SKU so the
@@ -26,6 +27,7 @@ inline int SmartSensCameraCountFromSerial(const std::string &serial_number) {
   if (serial_number[1] == '0') return 4;
   if (serial_number[1] == '1') return 1;
   if (serial_number[1] == '2') return 2;
+  if (serial_number[1] == '5') return 5;
   if (serial_number[1] == '6') return 6;
   return 0;
 }
@@ -60,7 +62,8 @@ inline int Ar0234CameraCountFromSerial(const std::string &serial_number) {
   return 0;
 }
 
-// How many image planes a consumer should ISP / preview / save.
+// Number of USB planes to read. S5 needs all four, including the C5|C6 pair.
+// Use CameraOutputCount for the number of images after splitting.
 // S1 still arrives on the S0/S2 lane layout; only C1 (image1/left) is used.
 // A3 arrives on the quad 3840x1080 layout; only C1/C2/C4 are shown.
 inline int SmartSensProcessedCameraCount(const std::string &serial_number,
@@ -70,10 +73,11 @@ inline int SmartSensProcessedCameraCount(const std::string &serial_number,
   return profile_num_cameras;
 }
 
-// S6 / A6. The FPGA reports the same column 0 for quad and six-image, so the
+// S5 / S6 / A6 transport. The FPGA reports the same column 0 for quad and six-image, so the
 // serial is the only thing that says byte lanes 2/3 carry half images.
 inline bool IsSixImageSerial(const std::string &serial_number) {
-  return SmartSensCameraCountFromSerial(serial_number) == 6 ||
+  const int sc = SmartSensCameraCountFromSerial(serial_number);
+  return sc == 5 || sc == 6 ||
          Ar0234CameraCountFromSerial(serial_number) == 6;
 }
 
@@ -94,7 +98,7 @@ static constexpr int kSmartSensSoftwareVersion8 = 8;
 
 // Metadata column 0 = sensor and board (EZ_CAMERA_LINKER_Params.v
 // CAM_HW_VERSION); column 1 = 07. Quad and six-image report the same value;
-// the FX3 serial (S0/A0 quad, S6/A6 six) tells them apart.
+// the FX3 serial (S0/A0 quad, S5/S6/A6 packed) tells them apart.
 //   02 = SC136HGS, default (0718) board    03 = AR0234, default board
 //   04 = SC136HGS, V1.6 board              05 = AR0234, V1.6 board
 // All four share the FX3 transport of their sensor (2560x1024 or 3840x1080),
@@ -187,10 +191,29 @@ inline const char *CameraModeName(int hardware_version, bool six_image,
   }
 }
 
-// Images the host should present. Six-image units still occupy four USB
+// Layout capacity for callers without a serial. Packed units occupy four USB
 // byte lanes; lane_cameras is that transport count (4, or 2/1 for S2/S1).
 inline int CameraModeImageCount(bool six_image, int lane_cameras) {
   return six_image && lane_cameras >= 4 ? 6 : lane_cameras;
+}
+
+// Logical output count, independent of the four-plane USB buffer size.
+// S5 omits the last half image in the board's normal six-image order.
+inline int CameraOutputCount(const std::string &serial_number, int profile_num_cameras) {
+  const int lane_cameras = SmartSensProcessedCameraCount(serial_number, profile_num_cameras);
+  if (lane_cameras >= 4 && SmartSensCameraCountFromSerial(serial_number) == 5)
+    return 5;
+  return CameraModeImageCount(IsSixImageSerial(serial_number), lane_cameras);
+}
+
+inline const char *CameraModeNameForSerial(int hardware_version,
+                                           const std::string &serial_number,
+                                           bool ar0234_uxga = false) {
+  if (SmartSensCameraCountFromSerial(serial_number) == 5) {
+    if (hardware_version == kSmartSensHardwareVersion) return "SC136HGS(five/02)";
+    if (hardware_version == kSc136V16HardwareVersion) return "SC136HGS(V1.6 five/04)";
+  }
+  return CameraModeName(hardware_version, IsSixImageSerial(serial_number), ar0234_uxga);
 }
 
 // True when byte lanes 2/3 carry the four half-width images: a six-image
