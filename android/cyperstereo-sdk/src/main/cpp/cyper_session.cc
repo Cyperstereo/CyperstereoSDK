@@ -154,6 +154,7 @@ struct ProcessJob {
   RawTelemetrySnapshot telemetry;
   uint32_t hardware = 0, software = 0;
   std::array<double, 4> gain{};
+  std::array<double, 2> c56_gain{};
   std::array<bool, 4> nr_done{};
   double timestamp = 0;
   PpsSample time{};
@@ -243,11 +244,11 @@ struct Session::Impl {
   int ImageCount(uint32_t hardware, uint32_t software) const {
     if (!smartsens) return 2;
     const int lanes = std::min(process_cameras, 4);
-    // Six-image lane layout carries C3..C6 as half images in lanes 3/4;
-    // only the two full planes are handled until the half-image path is ported.
     if (lanes >= 4 && IsSmartSensHalfResLaneLayout(six_image, static_cast<int>(hardware),
-                                                   static_cast<int>(software)))
-      return 2;
+                                                   static_cast<int>(software))) {
+      // Keep the existing two-full-image preview for S6/A6.
+      return CameraOutputCount(info.serial, lanes) == 5 ? 5 : 2;
+    }
     return lanes;
   }
 
@@ -381,7 +382,9 @@ struct Session::Impl {
         if (!job_ready) {
           cv::Mat *planes[4] = {&fs.left_image, &fs.right_image, &fs.left_front_image,
                                 &fs.right_front_image};
-          for (int i = 0; i < images; ++i) cv::swap(*planes[i], job.raw[i]);
+          // S5 has five display slots but still only four USB planes.
+          for (int i = 0; i < std::min(images, 4); ++i) cv::swap(*planes[i], job.raw[i]);
+          job.c56_gain = {fs.c56_camera_gain[0], fs.c56_camera_gain[1]};
           job.telemetry = fs.raw_telemetry;
           job.hardware = fs.hardware_version;
           job.software = fs.software_version;
@@ -454,7 +457,9 @@ struct Session::Impl {
   void ProcessLoop() {
     ApplyThreadPriority(ThreadRole::kWorker, "cyper-isp");
     IspProcessor isp(CameraBgrIspMode());
-    cv::Mat color[4];
+    IspProcessor half_isp(isp.mode());
+    HalfResIspPlanes halves;
+    cv::Mat color[6];
     uint64_t sequence = 0;
     for (;;) {
       {
@@ -463,7 +468,7 @@ struct Session::Impl {
         if (stop) return;
       }
       try {
-        Process(isp, color, &sequence);
+        Process(isp, half_isp, halves, color, &sequence);
       } catch (const std::exception &e) {
         Fail(std::string("ISP: ") + e.what());
         return;
@@ -473,19 +478,40 @@ struct Session::Impl {
     }
   }
 
-  void Process(IspProcessor &isp, cv::Mat color[4], uint64_t *sequence) {
+  void Process(IspProcessor &isp, IspProcessor &half_isp, HalfResIspPlanes &planes,
+               cv::Mat color[6], uint64_t *sequence) {
     const int n = job.images;
-    for (int i = 0; i < 4; ++i) color[i].create(job.raw[i].size(), CV_8UC3);
+    const int full = n == 5 ? 2 : n;
+    for (int i = 0; i < full; ++i) color[i].create(job.raw[i].size(), CV_8UC3);
     if (!smartsens || mono) {
-      for (int i = 0; i < n; ++i) cv::cvtColor(job.raw[i], color[i], cv::COLOR_GRAY2BGR);
+      for (int i = 0; i < full; ++i) cv::cvtColor(job.raw[i], color[i], cv::COLOR_GRAY2BGR);
     } else {
       cv::Mat *raw[4] = {&job.raw[0], &job.raw[1], &job.raw[2], &job.raw[3]};
       cv::Mat *out[4] = {&color[0], &color[1], &color[2], &color[3]};
-      ApplyBayerCameraIsp(isp, raw, out, n, job.hardware, job.software, job.gain,
+      ApplyBayerCameraIsp(isp, raw, out, full, job.hardware, job.software, job.gain,
                           job.nr_done, job.telemetry);
     }
-    const cv::Mat *shown[4] = {&color[0], &color[1], &color[2], &color[3]};
-    if (smartsens && n >= 4 && V16QuadShowsC3ThenC4(static_cast<int>(job.hardware), false))
+    const cv::Mat *shown[5] = {&color[0], &color[1], &color[2], &color[3], &color[4]};
+    if (n == 5) {
+      cv::Mat half_raw[4];
+      planes.Split(job.raw[2], job.raw[3], half_raw);
+      cv::Mat *half = color + 2;
+      if (mono) {
+        for (int i = 0; i < 3; ++i) cv::cvtColor(half_raw[i], half[i], cv::COLOR_GRAY2BGR);
+      } else {
+        const auto meta = SelectSixImageHalves(job.hardware, job.software,
+                                               job.gain.data(), job.c56_gain.data());
+        const auto half_job = [&](int i) {
+          half[i].create(half_raw[i].size(), CV_8UC3);
+          return IspFrameJob(planes.IspRaw(half_raw, i), half[i], meta.name[i], meta.gain[i],
+                             meta.bayer[i], false, {}, planes.NrGainScale(), planes.demosaic_first);
+        };
+        half_isp.ApplyParallel({half_job(0), half_job(1), half_job(2)});
+      }
+      OrientSixImageHalves(job.hardware, half_raw, half);
+      const int *order = SixImageHalfOutputOrder(job.hardware);
+      for (int i = 0; i < 3; ++i) shown[i + 2] = &half[order[i]];
+    } else if (smartsens && n >= 4 && V16QuadShowsC3ThenC4(static_cast<int>(job.hardware), false))
       std::swap(shown[2], shown[3]);
 
     const std::string stamp = std::to_string(static_cast<int64_t>(job.timestamp * 10000));
@@ -506,7 +532,7 @@ struct Session::Impl {
   }
 
   // Queues one frame set; *result is the stamp or the reason it was not queued.
-  bool Save(const cv::Mat *const shown[4], int n, const std::string &dir,
+  bool Save(const cv::Mat *const shown[], int n, const std::string &dir,
             const std::string &format, const std::string &stamp, bool snapshot, std::string *result) {
     ImageWriter::Files files;
     files.dir = dir;
@@ -532,7 +558,7 @@ struct Session::Impl {
     return true;
   }
 
-  void Publish(const cv::Mat *const shown[4], int n, uint64_t *sequence) {
+  void Publish(const cv::Mat *const shown[], int n, uint64_t *sequence) {
     const bool single = job.zoom >= 0 && job.zoom < n;
     const int tiles = single ? 1 : n;
     const int cols = tiles == 1 ? 1 : 2;
@@ -580,7 +606,7 @@ Session::Session(std::shared_ptr<uvc::device> device) : impl_(new Impl) {
   d.info.frame_height = d.profile.frame_height;
   d.info.fps = d.profile.fps;
   d.info.cam_width = d.profile.cam_width;
-  d.info.images = d.smartsens ? std::min(d.process_cameras, 4) : 2;
+  d.info.images = d.ImageCount(d.profile.hardware_version, d.profile.software_version);
   // Swapped with FrameStreamData planes, which SetStreamData fills in place.
   for (auto &plane : d.job.raw)
     plane.create(d.profile.frame_height, d.profile.cam_width, CV_8U);

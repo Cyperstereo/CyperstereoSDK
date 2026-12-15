@@ -81,12 +81,10 @@ std::queue<GnssRecord> GNSS;
 std::mutex m_buf;
 std::condition_variable con;
 bool capture_finished = false;  // guarded by m_buf
-// S6/A6 serial = six-image FPGA build. Set in main before DataFlow starts.
-static bool g_six_image = false;
 static volatile std::sig_atomic_t stop_requested = 0;
 extern "C" void save_stop_handler(int) { stop_requested = 1; }
 void GetData(std::queue<ImuRecord> &imu_data, std::queue<ImageRecord> &image_data, std::queue<GnssRecord> &gnss_data);
-void DataFlow();
+void DataFlow(int output_count);
 bool pps_error = false;  // read by main only after joining DataFlow
 void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
                 uint32_t software_version,
@@ -100,25 +98,6 @@ void InputIMU(const PpsSample &time, double gyro_x, double gyro_y, double gyro_z
 void InputGNSS(const cyperstereo::GNSSStreamData &gnss);
 
 int main(int argc, char *argv[]) {
-#ifdef _WIN32
-  _mkdir("cam1");
-  _mkdir("cam2");
-  _mkdir("cam3");
-  _mkdir("cam4");
-  _mkdir("cam5");
-  _mkdir("cam6");
-  _mkdir("imu");
-  _mkdir("gnss");
-#else
-  mkdir("cam1", 0755);
-  mkdir("cam2", 0755);
-  mkdir("cam3", 0755);
-  mkdir("cam4", 0755);
-  mkdir("cam5", 0755);
-  mkdir("cam6", 0755);
-  mkdir("imu", 0755);
-  mkdir("gnss", 0755);
-#endif
   // We parallelise the per-camera work ourselves, so disable OpenCV's internal
   // threading to avoid oversubscribing the cores.
   cv::setNumThreads(1);
@@ -142,12 +121,23 @@ int main(int argc, char *argv[]) {
   const int num_cameras = profile.num_cameras;
   const int process_cameras =
       cyperstereo::SmartSensProcessedCameraCount(serial_num, num_cameras);
-  g_six_image = cyperstereo::IsSixImageSerial(serial_num);
+  const int output_count = cyperstereo::CameraOutputCount(serial_num, num_cameras);
+  const auto make_dir = [](const std::string &dir) {
+#ifdef _WIN32
+    _mkdir(dir.c_str());
+#else
+    mkdir(dir.c_str(), 0755);
+#endif
+  };
+  make_dir("imu");
+  make_dir("gnss");
+  for (int i = 1; i <= output_count; ++i)
+    make_dir("cam" + std::to_string(i));
   std::cout << "camera: " << profile.name << "  serial: "
             << (serial_num.empty() ? "(none)" : serial_num) << "  "
             << profile.frame_width << "x" << profile.frame_height << "@"
             << profile.fps << "  cameras: "
-            << cyperstereo::CameraModeImageCount(g_six_image, process_cameras);
+            << output_count;
   if (process_cameras == 1 && num_cameras > 1)
     std::cout << "  process: C1 only (S1 color SKU)";
   else if (process_cameras == 3 && num_cameras > 3)
@@ -186,7 +176,7 @@ int main(int argc, char *argv[]) {
   for (int i = 1; i + 1 < argc; ++i)
     if (std::string(argv[i]) == "--seconds") record_seconds = std::atof(argv[i + 1]);
   const auto record_start = std::chrono::steady_clock::now();
-  std::thread data_flow{DataFlow};
+  std::thread data_flow{DataFlow, output_count};
   while (!stop_requested) {
     if (record_seconds > 0 &&
         std::chrono::duration<double>(std::chrono::steady_clock::now() - record_start).count() >=
@@ -351,7 +341,7 @@ void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
     con.notify_one();
 }
 
-void DataFlow() {
+void DataFlow(int output_count) {
   // This thread does the heavy per-camera work (WB + demosaic + PNG encode),
   // so run it at real-time worker priority (configured in thread_priority.h).
   cyperstereo::ApplyThreadPriority(cyperstereo::ThreadRole::kWorker, "dataflow");
@@ -475,9 +465,10 @@ void DataFlow() {
         // C3h|C4h).
         const bool half_res_lanes = four_ok &&
             IsSmartSensHalfResLaneLayout(
-                g_six_image,
+                output_count > 4,
                 static_cast<int>(record.hardware_version),
                 static_cast<int>(record.software_version));
+        const int half_count = half_res_lanes ? output_count - 2 : 0;
         const SixImageHalves halves = SelectSixImageHalves(
             record.hardware_version, record.software_version,
             record.camera_gain.data(), record.c56_gain.data());
@@ -485,12 +476,12 @@ void DataFlow() {
         // ./cam2 already hold the full C1/C2, so the halves go to ./camNh.
         const bool v16_halves = halves.camera[0] == 3;
         std::string half_dirs[4];
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < half_count; ++i)
           half_dirs[i] = "./cam" + std::to_string(halves.camera[i]) +
                          (v16_halves ? "/" : "h/");
         if (half_res_lanes && !half_res_announced) {
           if (!v16_halves) {
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < half_count; ++i) {
 #ifdef _WIN32
               _mkdir(half_dirs[i].c_str());
 #else
@@ -499,17 +490,14 @@ void DataFlow() {
             }
           }
           std::cout << "[half-res] " << record.hardware_version << "/"
-                    << record.software_version << " six-image "
-                    << (IsAr0234FamilyHardware(
-                            static_cast<int>(record.hardware_version))
+                    << record.software_version << " " << output_count << "-image "
+                    << (IsAr0234FamilyHardware(static_cast<int>(record.hardware_version))
                             ? "AR0234" : "SC136HGS")
-                    << ": lanes 2/3 -> C" << halves.camera[0] << "h/C"
-                    << halves.camera[1] << "h/C" << halves.camera[2] << "h/C"
-                    << halves.camera[3] << "h "
-                    << SmartSensHalfResWidth(imgs[2].cols) << "x"
-                    << SmartSensHalfResHeight(imgs[2].rows) << " (saved to "
-                    << half_dirs[0] << " " << half_dirs[1] << " "
-                    << half_dirs[2] << " " << half_dirs[3] << ")" << std::endl;
+                    << " " << SmartSensHalfResWidth(imgs[2].cols) << "x"
+                    << SmartSensHalfResHeight(imgs[2].rows);
+          for (int i = 0; i < half_count; ++i)
+            std::cout << " C" << halves.camera[i] << "h -> " << half_dirs[i];
+          std::cout << std::endl;
           half_res_announced = true;
         }
         bool saved = false;
@@ -552,15 +540,15 @@ void DataFlow() {
               // runs them where there is no hardware ISP or it does not take
               // the batch.
               const bool on_hardware =
-                  isp.ApplyHardwareWith(jobs, 2, half_isp, jobs + 2, 4);
-              const bool six = use_six_scheduler &&
+                  isp.ApplyHardwareWith(jobs, 2, half_isp, jobs + 2, half_count);
+              const bool six = output_count == 6 && use_six_scheduler &&
                   IsAr0234FamilyHardware(static_cast<int>(hw));
               if (!on_hardware && six) {
                 if (!six_isp) six_isp.reset(new SixCameraIspProcessor());
                 six_isp->Apply(jobs);
               } else if (!on_hardware) {
                 isp.ApplyParallel(jobs, 2);
-                half_isp.ApplyParallel(jobs + 2, 4);
+                half_isp.ApplyParallel(jobs + 2, half_count);
               }
               OrientSixImageHalves(hw, half_raw, half_color,
                                    IsAr0234FpgaOriented(record.raw_telemetry));
@@ -573,7 +561,7 @@ void DataFlow() {
             }
             std::thread th[4];
             if (half_res_lanes) {
-              for (int i = 0; i < 4; ++i) {
+              for (int i = 0; i < half_count; ++i) {
                 th[i] = std::thread([&, i] {
                   cv::imwrite(half_dirs[i] + image_name, half_color[i]);
                 });

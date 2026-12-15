@@ -1,4 +1,4 @@
-﻿Cyperstereo View 3.0（Windows + Linux，20261214）
+Cyperstereo View 3.0（Windows + Linux，20261216）
 
 Windows 版和 Linux 版都是拷到目标电脑即可使用，不需要安装 Python、ROS、OpenCV、Kalibr 或 OpenMVIS。
 Linux 版面向 Ubuntu 16.04、18.04、20.04、22.04、24.04（x86_64）。
@@ -12,8 +12,11 @@ Linux 版面向 Ubuntu 16.04、18.04、20.04、22.04、24.04（x86_64）。
                                 Linux 可直接运行的发布包（只有这一个程序包，不含源码）
   Linux\Linux构建说明.txt       Linux 版的解压和运行步骤
 
-20261214 发布说明
-  - Windows 和 Linux 的采集程序都基于 CyperstereoSDK develop，提交 304c551c6e96840e22b59dfdd0fbec916fd2aa31。
+20261216 发布说明
+  - Windows 和 Linux 使用本地 SDK af94a345 加五目改动，主机程序支持 S5、S2M，前缀不区分大小写。
+  - S5（例如 S500006、S500009）使用六目 FPGA 固件。V1.6 显示 C1、C2 全幅及 C3h、C4h、C5h 半幅。预览、放大、抓拍和连续保存只输出前五路。V1.6 连续 10 帧未检测到 C5/C6 标记时会提示并暂按四目显示。
+  - S2M 为 SC136HGS 双目灰度相机。C1 和 C2 直接输出单通道灰度，跳过彩色 ISP。PNG 为无损灰度图像，JPEG 为有损灰度图像。普通 S2 保持彩色处理。
+  - 本次通过离线模拟数据验证，未连接实机。Linux 为交叉编译包，未在 Linux 系统上进行运行验证。
   - Windows 的普通版与 UART 版合并为一个 CyperstereoView.exe，串口设置在“图像”页。请完整保留 openmvis 子目录。
   - 两端均包含图形界面、命令行、预览和保存、IMU、帧率、串口设置、标定、图像检查、FPGA 与 FX3 升级。界面支持中文和英文。
   - FPGA 页写入默认自动加速。支持 V2 且预检通过时最高 400 kHz。旧 V1 设备沿用原协议。取消勾选可用原 100 kHz 写入策略，命令行可加 --slow-write。连接检查只读，擦写失败不会自动重试，完成后做整区回读校验。
