@@ -464,7 +464,7 @@ static constexpr int kAr0234UxgaFrameWidth = kAr0234UxgaCamWidth * 2;
 static constexpr int kAr0234UxgaFrameWidthStereo = kAr0234UxgaCamWidth;
 static constexpr int kAr0234UxgaFrameHeight = 1200;
 
-// Six-image half lanes (S6/A6 serials; see smartsens_metadata.h): split the
+// Six-image half lanes (S5/S6/A6 serials; see smartsens_metadata.h): split the
 // two full-width "third/fourth" planes into the four horizontally binned
 // camera images, output order lane2 left, lane2 right, lane3 left, lane3
 // right (C3h C4h C5h C6h on V1.6, C1h C2h C3h C4h on the default board).
@@ -731,7 +731,7 @@ struct CameraProfile {
   int gnss_base_col;
 };
 
-// SmartSens serial layout: S0xxxxxx=quad, S6xxxxxx=six-camera,
+// SmartSens serial layout: S0xxxxx=quad, S5xxxxx=five, S6xxxxx=six,
 // S1xxxxxx=mono color (C1 only), and S2xxxxxx=stereo.  All use 1280-pixel
 // SC136HGS planes; the UVC
 // transport is 2560 wide for four byte lanes (C1/C2/C4/C3) and 1280 wide
@@ -742,10 +742,15 @@ static constexpr CameraProfile kProfileSmartSensQuad{
     kFx3FrameFps, 4, kSmartSensCamWidth, kFx3FrameHeight - 1,
     kSmartSensLegacyImuSamplesPerFrame, 72};
 
-// S6 six-image SC136HGS: same 2560x1024 transport as the quad. num_cameras
+// S5/S6 packed SC136HGS: same 2560x1024 transport as the quad. num_cameras
 // counts byte lanes; lanes 2/3 carry four half images. hardware_version is
 // only the starting guess: column 0 (02 default board / 04 V1.6) is latched
 // from the first frame, and the name is refined with it.
+static constexpr CameraProfile kProfileSmartSensFive{
+    "SC136HGS(five)", kSmartSensHardwareVersion, kSmartSensSoftwareVersion7,
+    kFx3FrameWidth, kFx3FrameHeight, kFx3FrameFps, 4, kSmartSensCamWidth,
+    kFx3FrameHeight - 1, kSmartSensLegacyImuSamplesPerFrame, 72};
+
 static constexpr CameraProfile kProfileSmartSensSix{
     "SC136HGS(six)", kSmartSensHardwareVersion, kSmartSensSoftwareVersion7,
     kFx3FrameWidth, kFx3FrameHeight, kFx3FrameFps, 4, kSmartSensCamWidth,
@@ -845,9 +850,10 @@ inline const CameraProfile &SelectSmartSensBySerial(
   const int override_count = CameraCountOverride();
   const int camera_count =
       override_count ? override_count : SmartSensCameraCountFromSerial(serial_num);
-  // S6 is an SC136HGS six-image unit even if an old UVC descriptor also
+  // S5 and S6 use SC136HGS packing even if an old UVC descriptor also
   // advertises another size. S0 stays the quad. Column 0 (02 / 04) only
   // names the board; the serial decides the lane layout.
+  if (camera_count == 5) return kProfileSmartSensFive;
   if (camera_count == 6) return kProfileSmartSensSix;
   // Older AR0234 units reuse the S-prefixed serials; only the advertised UVC
   // size tells them apart from SC136HGS.
@@ -1091,11 +1097,12 @@ struct FrameStreamData {
   int imu_rate_hz{0};
 	double image_timestamp;   // exposure END, common to all sensors (seconds)
 
-  // Per-display-plane AE telemetry, parsed from the SmartSens metadata row.
+  Mt9Ae mt9_ae{};
+  // Per-display-plane AE telemetry from the metadata row.
   // Index: 0=image1(left), 1=image2(right), 2=image3(left_front),
-  // 3=image4(right_front). Unused SmartSens planes and all MT9V planes stay 0.
+  // 3=image4(right_front). MT9V034 uses C2 left, C1 right. Legacy MT9 stays zero.
   // Each sensor runs its own AEC, so these generally differ between cameras.
-  // These are the FPGA AEC targets sent to I2C, not sensor-register readback.
+  // MT9 fields use sensor status/manual readback when mt9_ae.present.
   uint16_t exposure_lines[4]{};          // target exposure, in rows
   double   exposure_time[4]{};           // seconds = exposure_lines * Tline
   double   camera_temperature[4]{};      // Celsius; AR0234 unavailable = NaN
@@ -1121,7 +1128,7 @@ struct FrameStreamData {
   // each has its own exposure length, so each midpoint differs.
   double   image_midpoint_timestamp[4]{};
 
-  // V1.6 six-image (S6/A6 serial with 04/07 or 05/07): AE telemetry of the
+  // V1.6 six-image (S5/S6/A6 serial with 04/07 or 05/07): AE telemetry of the
   // two cameras that exist only as half images, index 0 = C5, 1 = C6
   // (metadata columns 132..138).
   // C3/C4 use the arrays above (display planes 3/2).  All zero otherwise.
@@ -14867,6 +14874,14 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
         const int imu_end_col =
             kMetaImuBaseCol + prof.imu_samples_per_frame * kImuWordsPerSample;
         const int gnss_end_col = prof.gnss_base_col + 23;
+        int mt9_ext_slots = 0, mt9_pps_entries = -1;
+        fs.mt9_ae = {};
+        if (!IsSmartSensProfile(prof)) {
+          for (int p=0; p<4; ++p) {
+            fs.exposure_lines[p]=0;
+            fs.exposure_time[p]=fs.camera_gain[p]=fs.isp_camera_gain[p]=0;
+          }
+        }
         // The SmartSens marker itself selects either the 81-column legacy
         // layout or the 135-column v5 layout, so validate against the largest
         // supported layout before reading the marker. MT9 keeps its GNSS bound.
@@ -14899,7 +14914,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           // The hardware family fixes the plane size negotiated at open, so
           // only the software version and the board code of the same sensor
           // family (02<->04, 03<->05) may change at run time. Quad versus
-          // six-image is fixed by the serial (S0/A0 vs S6/A6).
+          // six-image is fixed by the serial (S0/A0 vs S5/S6/A6).
           if (IsSmartSensProfile(prof) &&
               SensorFamilyHardwareVersion(ver0) ==
                   SensorFamilyHardwareVersion(prof.hardware_version) &&
@@ -14908,7 +14923,6 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                 ver1 != frame_info.profile.software_version) {
               const bool hardware_changed =
                   ver0 != frame_info.profile.hardware_version;
-              const bool six_image = IsSixImageSerial(fs.serial_num);
               frame_info.profile.hardware_version = ver0;
               frame_info.profile.software_version = ver1;
               // Leave an S2/S1 name alone; quad and six-image SKUs take the
@@ -14927,10 +14941,11 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                   !triple && serial_cameras != 1 && serial_cameras != 2;
               if (lane_sku &&
                   (hardware_changed ||
+                   frame_info.profile.name == kProfileSmartSensFive.name ||
                    frame_info.profile.name == kProfileSmartSensSix.name ||
                    frame_info.profile.name == kProfileAr0234Six.name ||
                    frame_info.profile.name == kProfileAr0234UxgaSix.name)) {
-                if (const char *mode = CameraModeName(ver0, six_image, uxga))
+                if (const char *mode = CameraModeNameForSerial(ver0, fs.serial_num, uxga))
                   frame_info.profile.name = mode;
               }
               std::cout << "[api] SmartSens firmware from metadata: "
@@ -14938,7 +14953,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               if (triple)
                 std::cout << frame_info.profile.name;
               else if (const char *mode =
-                           CameraModeName(ver0, six_image, uxga))
+                           CameraModeNameForSerial(ver0, fs.serial_num, uxga))
                 std::cout << mode;
               std::cout << std::endl;
             }
@@ -15061,6 +15076,10 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             fs.frame_rate = Mt9FrameRateFromMarkers(
                 meta_u(kFrameRateMarkerCol), meta_u(kImuExtInfoCol),
                 &imu_ext_slots);
+            if (ImuExtEndColForSlots(imu_ext_slots) > lo_plane->cols) {
+              fs.frame_rate = 0;
+              imu_ext_slots = 0;
+            }
           }
           // A rate switch spans one period of the slower rate.
           const int gap_frame_rate =
@@ -15265,7 +15284,8 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               (meta_u(kSixCamC56MarkerCol) >> 8) == kSixCamC56MarkerHigh) {
             const int marker = meta_u(kSixCamC56MarkerCol);
             fs.c56_telemetry_valid = true;
-            for (int c = 0; c < 2; ++c) {
+            const int extra_cameras = CameraOutputCount(fs.serial_num, 4) - 4;
+            for (int c = 0; c < extra_cameras; ++c) {
               fs.c56_present[c] = ((marker >> c) & 1) != 0;
               const int lines = meta_u(kSixCamC56ExposureCol + c);
               fs.c56_exposure_lines[c] = static_cast<uint16_t>(lines);
@@ -15300,6 +15320,14 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             }
           }
 
+          if (!IsSmartSensProfile(prof) && fs.frame_rate && lo_plane->cols>=48) {
+            fs.mt9_ae = DecodeMt9Ae(meta_u);
+            for (int p=0; p<2; ++p) {
+              fs.exposure_lines[p]=static_cast<uint16_t>(fs.mt9_ae.rows[p]);
+              fs.exposure_time[p]=fs.mt9_ae.seconds(p);
+              fs.camera_gain[p]=fs.mt9_ae.gain(p);
+            }
+          }
           fs.aec_diagnostics = DecodeSc136Aec(ver0, ver1, meta_u);
           for (int p = 0; p < 4; ++p) {
             fs.isp_camera_gain[p] = fs.camera_gain[p];
@@ -15437,14 +15465,24 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           fs.pps = PpsTimeStreamData{};
           PpsMetaBlock pps_block{};
           bool pps_row = false;
-          if (IsSmartSensProfile(prof) && lo_plane->cols >= kPpsMaxMetadataCols) {
+          // The MT9 transport has 752 columns. Require its valid rate pair
+          // as well as B5/B6 so legacy pixel data cannot enable PPS alone.
+          const bool mt9_pps = !IsSmartSensProfile(prof) && fs.frame_rate != 0 &&
+                               lo_plane->cols >= kMt9PpsMetadataCols;
+          const int pps_header = mt9_pps ? kMt9PpsImuHeaderCol : kPpsImuHeaderCol;
+          if (mt9_pps || (IsSmartSensProfile(prof) &&
+                          lo_plane->cols >= kPpsMaxMetadataCols)) {
             uint16_t w[8];
             for (int c = 0; c < 8; ++c)
               w[c] = static_cast<uint16_t>(meta_u(kPpsImageCol + c));
             pps_row = DecodePpsMetaBlock(
-                          w, static_cast<uint16_t>(meta_u(kPpsImuHeaderCol)),
+                          w, static_cast<uint16_t>(meta_u(pps_header)),
                           &pps_block) &&
                       pps_block.imu_entries <= imu_slots;
+          }
+          if (!IsSmartSensProfile(prof)) {
+            mt9_ext_slots = imu_ext_slots;
+            if (pps_row) mt9_pps_entries = pps_block.imu_entries;
           }
           frame_info.pps_confirm =
               pps_row ? (std::min)(frame_info.pps_confirm + 1, kPpsConfirmFrames)
@@ -15476,7 +15514,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           auto pps_slot_ns = [&](int i) -> int64_t {
             if (!pps_ok || !frame_info.pps_have_sec || i >= pps_block.imu_entries)
               return 0;
-            const int c = kPpsImuHeaderCol + 1 + 2 * i;
+            const int c = pps_header + 1 + 2 * i;
             const int w0 = meta_u(c);
             const uint32_t sub = (static_cast<uint32_t>(w0 & 0xff) << 16) |
                                  static_cast<uint32_t>(meta_u(c + 1));
@@ -15859,8 +15897,10 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           // frame_rate is non-zero only after the column-160/161 markers match.
           // meta_u is out of scope here; the images still hold the original bytes.
           // GNSS columns 48..70 are present on both M150 and M60.
-          RepairMt9MetadataRows(fs.left_image, prof.meta_row, fs.frame_rate != 0);
-          RepairMt9MetadataRows(fs.right_image, prof.meta_row, fs.frame_rate != 0);
+          RepairMt9MetadataRows(fs.left_image, prof.meta_row, fs.frame_rate != 0,
+                                mt9_ext_slots, mt9_pps_entries, fs.mt9_ae.present);
+          RepairMt9MetadataRows(fs.right_image, prof.meta_row, fs.frame_rate != 0,
+                                mt9_ext_slots, mt9_pps_entries, fs.mt9_ae.present);
         }
 
         {

@@ -2,6 +2,7 @@
 #define CYPERSTEREO_SMARTSENS_METADATA_H_
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 // Platform-neutral SmartSens firmware and metadata description.
@@ -12,9 +13,9 @@
 namespace cyperstereo {
 
 // Cyperstereo SmartSens serials encode the SKU in character 1:
-// S0xxxxxx=quad (C1/C2/C4/C3), S6xxxxxx=six-image,
+// S0xxxxxx=quad (C1/C2/C4/C3), S5xxxxx=first five of six, S6xxxxx=six-image,
 // S1xxxxxx=mono color (process C1 only), S2xxxxxx=stereo (C1/C2).
-// S0 and S6 share the four-lane 2560x1024 transport and the same metadata
+// S0, S5 and S6 share the four-lane 2560x1024 transport and the same metadata
 // column 0 (02 default board, 04 V1.6), so the serial alone selects the
 // lane layout. The FX3 transport may still carry unused lanes for S1;
 // consumers must skip those planes. Return 0 for another family/SKU so the
@@ -26,6 +27,7 @@ inline int SmartSensCameraCountFromSerial(const std::string &serial_number) {
   if (serial_number[1] == '0') return 4;
   if (serial_number[1] == '1') return 1;
   if (serial_number[1] == '2') return 2;
+  if (serial_number[1] == '5') return 5;
   if (serial_number[1] == '6') return 6;
   return 0;
 }
@@ -60,7 +62,8 @@ inline int Ar0234CameraCountFromSerial(const std::string &serial_number) {
   return 0;
 }
 
-// How many image planes a consumer should ISP / preview / save.
+// Number of USB planes to read. S5 needs all four, including the C5|C6 pair.
+// Use CameraOutputCount for the number of images after splitting.
 // S1 still arrives on the S0/S2 lane layout; only C1 (image1/left) is used.
 // A3 arrives on the quad 3840x1080 layout; only C1/C2/C4 are shown.
 inline int SmartSensProcessedCameraCount(const std::string &serial_number,
@@ -70,10 +73,11 @@ inline int SmartSensProcessedCameraCount(const std::string &serial_number,
   return profile_num_cameras;
 }
 
-// S6 / A6. The FPGA reports the same column 0 for quad and six-image, so the
+// S5 / S6 / A6 transport. The FPGA reports the same column 0 for quad and six-image, so the
 // serial is the only thing that says byte lanes 2/3 carry half images.
 inline bool IsSixImageSerial(const std::string &serial_number) {
-  return SmartSensCameraCountFromSerial(serial_number) == 6 ||
+  const int sc = SmartSensCameraCountFromSerial(serial_number);
+  return sc == 5 || sc == 6 ||
          Ar0234CameraCountFromSerial(serial_number) == 6;
 }
 
@@ -94,7 +98,7 @@ static constexpr int kSmartSensSoftwareVersion8 = 8;
 
 // Metadata column 0 = sensor and board (EZ_CAMERA_LINKER_Params.v
 // CAM_HW_VERSION); column 1 = 07. Quad and six-image report the same value;
-// the FX3 serial (S0/A0 quad, S6/A6 six) tells them apart.
+// the FX3 serial (S0/A0 quad, S5/S6/A6 packed) tells them apart.
 //   02 = SC136HGS, default (0718) board    03 = AR0234, default board
 //   04 = SC136HGS, V1.6 board              05 = AR0234, V1.6 board
 // All four share the FX3 transport of their sensor (2560x1024 or 3840x1080),
@@ -187,10 +191,29 @@ inline const char *CameraModeName(int hardware_version, bool six_image,
   }
 }
 
-// Images the host should present. Six-image units still occupy four USB
+// Layout capacity for callers without a serial. Packed units occupy four USB
 // byte lanes; lane_cameras is that transport count (4, or 2/1 for S2/S1).
 inline int CameraModeImageCount(bool six_image, int lane_cameras) {
   return six_image && lane_cameras >= 4 ? 6 : lane_cameras;
+}
+
+// Logical output count, independent of the four-plane USB buffer size.
+// S5 omits the last half image in the board's normal six-image order.
+inline int CameraOutputCount(const std::string &serial_number, int profile_num_cameras) {
+  const int lane_cameras = SmartSensProcessedCameraCount(serial_number, profile_num_cameras);
+  if (lane_cameras >= 4 && SmartSensCameraCountFromSerial(serial_number) == 5)
+    return 5;
+  return CameraModeImageCount(IsSixImageSerial(serial_number), lane_cameras);
+}
+
+inline const char *CameraModeNameForSerial(int hardware_version,
+                                           const std::string &serial_number,
+                                           bool ar0234_uxga = false) {
+  if (SmartSensCameraCountFromSerial(serial_number) == 5) {
+    if (hardware_version == kSmartSensHardwareVersion) return "SC136HGS(five/02)";
+    if (hardware_version == kSc136V16HardwareVersion) return "SC136HGS(V1.6 five/04)";
+  }
+  return CameraModeName(hardware_version, IsSixImageSerial(serial_number), ar0234_uxga);
 }
 
 // True when byte lanes 2/3 carry the four half-width images: a six-image
@@ -267,8 +290,50 @@ inline int FrameRateFromMarker(int marker_word) {
 
 // MT9V034 bitstreams with host-selectable rate use the same columns 160/161
 // with column 161 = {0x04, n}: their extension follows four legacy slots
-// (columns 5..40) and is used at 30 Hz and below.
+// (columns 5..40). The fast IMU layout uses 52 extensions at every rate.
+// MT9V034 telemetry v1, words 41..47. Display order is C2, C1.
+// Zero readings mean unavailable. The pulse width is an independent C1
+// measurement; keep it separate from the sensor's AEC status registers.
+struct Mt9Ae {
+  bool present{}, snapshot{};
+  int sequence{}, led_ticks{};  // 10 ns ticks
+  int rows[2]{}, gain_code[2]{}, bin[2]{-1,-1};
+  double seconds(int p) const { return rows[p] * 0.000031165; }
+  double gain(int p) const {
+    const int x = gain_code[p];
+    return (x < 32 ? x : (x & ~1)) / 16.0;
+  }
+};
+template<class ReadWord> inline Mt9Ae DecodeMt9Ae(ReadWord word) {
+  Mt9Ae a;
+  if (word(41)!=0xd934 || (word(43)>>8)!=0xa1 || (word(45)>>8)!=0xa2 ||
+      !(word(47)&0x80)) return a;
+  a.present = true;
+  a.sequence = word(47)>>8;
+  a.snapshot = (word(47)&0x40)!=0;
+  if (word(47)&0x20) a.led_ticks = ((word(47)&31)<<16) | word(46);
+  for (int p=0; p<2; ++p) {
+    const int off=44-2*p, rows=word(off)&511, code=word(off+1)&127;
+    if (!(word(off+1)&128) || rows<1 || rows>481 || code<16 || code>64) continue;
+    a.rows[p]=rows;
+    a.gain_code[p]=code;
+    const int bin=word(off)>>9;
+    if (bin<=64) a.bin[p]=bin;
+  }
+  return a;
+}
+
 static constexpr int kMt9LegacyImuSamplesPerFrame = 4;
+static constexpr int kMt9FastImuExtSlots = 52;
+static constexpr int kMt9PpsImuHeaderCol = 634;
+static constexpr int kMt9MaxImuSlots =
+    kMt9LegacyImuSamplesPerFrame + kMt9FastImuExtSlots;
+static constexpr int kMt9PpsMetadataCols =
+    kMt9PpsImuHeaderCol + 1 + 2 * kMt9MaxImuSlots;
+static_assert(kImuExtBaseCol + kMt9FastImuExtSlots * kImuWordsPerSample <=
+                  kMt9PpsImuHeaderCol &&
+              kMt9MaxImuSlots <= kImuMaxSamplesPerFrame &&
+              kMt9PpsMetadataCols <= 752, "MT9 metadata bounds");
 
 // Extension IMU slot count from the column-161 word (0 when absent/invalid).
 // The high byte is the legacy slot count of the layout.
@@ -293,16 +358,18 @@ inline int ImuExtEndColForSlots(int ext_slots) {
 
 // MT9V034 rate markers. The MT9 version marker is unchanged (old SDKs keep
 // working), so older bitstreams carry image pixels at columns 160/161: accept
-// only the exact pair the FPGA writes, extension on at 30 Hz and below.
+// only exact legacy markers or the fast 52-slot variant.
 // Returns the rate (0 when absent) and sets *ext_slots.
 inline int Mt9FrameRateFromMarkers(int marker_word, int info_word,
                                    int *ext_slots) {
   *ext_slots = 0;
   const int fps = FrameRateFromMarker(marker_word);
   if (fps == 0) return 0;
-  const int expect_ext = fps <= 30 ? kImuExtMaxSamplesPerFrame : 0;
-  if (info_word != ((kMt9LegacyImuSamplesPerFrame << 8) | expect_ext)) return 0;
-  *ext_slots = expect_ext;
+  const int legacy_ext = fps <= 30 ? kImuExtMaxSamplesPerFrame : 0;
+  const int n = info_word & 0xff;
+  if ((info_word >> 8) != kMt9LegacyImuSamplesPerFrame ||
+      (n != legacy_ext && n != kMt9FastImuExtSlots)) return 0;
+  *ext_slots = n;
   return fps;
 }
 
@@ -542,7 +609,7 @@ struct PpsMetaBlock {
   bool imu_underrun;
 };
 
-// cols148_155 = metadata words 148..155, header = word 1026.
+// cols148_155 = metadata words 148..155, header = word 1026 (MT9 uses 634).
 inline bool DecodePpsMetaBlock(const uint16_t cols148_155[8], uint16_t header,
                                PpsMetaBlock *b) {
   const uint16_t *w = cols148_155;

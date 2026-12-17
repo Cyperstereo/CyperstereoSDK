@@ -71,5 +71,5 @@ It prints `PASS` only if frames, IMU, preview, the snapshot and the recording al
 
 ## Not done yet
 
-- Preview for six-image units (S6/A6 on V1.6 FPGA) shows only C1/C2; the half-image layout is not ported from `cyper_stream`.
+- S5 preview, snapshots and recording use the first five images of the six-image layout (V1.6: C1, C2, C3h, C4h, C5h). S6/A6 retain the C1/C2-only Android preview.
 - No CI yet. Native code and Kotlin have not been built with the NDK / Gradle, and nothing has run on a phone.

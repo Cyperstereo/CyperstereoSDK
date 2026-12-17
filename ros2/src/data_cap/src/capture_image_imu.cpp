@@ -145,14 +145,15 @@ public:
         const int process_cameras =
             cyperstereo::SmartSensProcessedCameraCount(serial_num, num_cameras);
         const bool is_bayer = cyperstereo::IsSmartSensProfile(profile);
-        // S6/A6 serial = six-image FPGA build (column 0 is the same as the quad).
+        // S5/S6/A6 serial = six-image FPGA build (column 0 is the same as the quad).
         const bool six_image = IsSixImageSerial(serial_num);
+        const int output_count = CameraOutputCount(serial_num, num_cameras);
         RCLCPP_INFO(this->get_logger(),
                     "camera: %s  serial: %s  %dx%d@%d  cameras: %d%s",
                     profile.name,
                     serial_num.empty() ? "(none)" : serial_num.c_str(),
                     profile.frame_width, profile.frame_height, profile.fps,
-                    CameraModeImageCount(six_image, process_cameras),
+                    output_count,
                     (process_cameras == 1 && num_cameras > 1)
                         ? "  process: C1 only (S1 color SKU)"
                         : (process_cameras == 3 && num_cameras > 3)
@@ -206,7 +207,7 @@ public:
         HalfResIspPlanes half_planes;
         IspProcessor isp(CameraBgrIspMode()), half_isp(isp.mode());
         std::unique_ptr<SixCameraIspProcessor> six_isp;
-        const bool use_six_scheduler = isp.UsesFastBalanced() &&
+        const bool use_six_scheduler = output_count == 6 && isp.UsesFastBalanced() &&
             !FastEnvTruthy("CYPERSTEREO_DISABLE_SIX_CAMERA_ISP");
         bool six_announced = false;
 
@@ -286,22 +287,18 @@ public:
 
             if (is_bayer && half_res_lanes)
             {
-                // S6/A6: lanes 2/3 are half images (V1.6: C3|C4 and C5|C6,
+                // S5/S6/A6: lanes 2/3 are half images (V1.6: C3|C4 and C5|C6,
                 // default board: C1|C2 and C3|C4).
-                output_cameras = 6;
+                output_cameras = output_count;
                 const SixImageHalves halves = SelectSixImageHalves(
                     hardware_version, software_version, camera_gain.data(),
                     c56_gain.data());
                 const int *half_order = SixImageHalfOutputOrder(hardware_version);
                 if (!six_announced) {
-                    const char *mode =
-                        CameraModeName(static_cast<int>(hardware_version), true);
-                    RCLCPP_INFO(this->get_logger(),
-                        "%s six-image output: /cam0..5/image_raw = C1, C2 full, "
-                        "C%dh C%dh C%dh C%dh half-width/half-height",
-                        mode ? mode : "SmartSens", halves.camera[half_order[0]],
-                        halves.camera[half_order[1]], halves.camera[half_order[2]],
-                        halves.camera[half_order[3]]);
+                    const char *mode = CameraModeNameForSerial(
+                        static_cast<int>(hardware_version), serial_num);
+                    RCLCPP_INFO(this->get_logger(), "%s: /cam0..%d/image_raw (2 full, %d half-size)",
+                        mode ? mode : "SmartSens", output_cameras - 1, output_cameras - 2);
                     six_announced = true;
                 }
                 half_planes.Split(left_front_image, right_front_image, half_raw);
@@ -318,20 +315,20 @@ public:
                 // runs them where there is no hardware ISP or it does not
                 // take the batch.
                 const bool on_hardware =
-                    isp.ApplyHardwareWith(jobs, 2, half_isp, jobs + 2, 4);
+                    isp.ApplyHardwareWith(jobs, 2, half_isp, jobs + 2, output_cameras - 2);
                 if (!on_hardware && use_six_scheduler) {
                     if (!six_isp) six_isp.reset(new SixCameraIspProcessor());
                     six_isp->Apply(jobs);
                 } else if (!on_hardware) {
                     isp.ApplyParallel(jobs, 2);
-                    half_isp.ApplyParallel(jobs + 2, 4);
+                    half_isp.ApplyParallel(jobs + 2, output_cameras - 2);
                 }
                 OrientSixImageHalves(hardware_version, half_raw, half_color,
                              ar0234_fpga_oriented);
                 const cv::Mat *color[6] = {&left_color, &right_color,
                     &half_color[half_order[0]], &half_color[half_order[1]],
                     &half_color[half_order[2]], &half_color[half_order[3]]};
-                for (int i = 0; i < 6; ++i) {
+                for (int i = 0; i < output_cameras; ++i) {
                     msg[i].encoding = "bgr8";
                     msg[i].image = *color[i];
                 }
