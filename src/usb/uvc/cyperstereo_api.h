@@ -1097,11 +1097,12 @@ struct FrameStreamData {
   int imu_rate_hz{0};
 	double image_timestamp;   // exposure END, common to all sensors (seconds)
 
-  // Per-display-plane AE telemetry, parsed from the SmartSens metadata row.
+  Mt9Ae mt9_ae{};
+  // Per-display-plane AE telemetry from the metadata row.
   // Index: 0=image1(left), 1=image2(right), 2=image3(left_front),
-  // 3=image4(right_front). Unused SmartSens planes and all MT9V planes stay 0.
+  // 3=image4(right_front). MT9V034 uses C2 left, C1 right. Legacy MT9 stays zero.
   // Each sensor runs its own AEC, so these generally differ between cameras.
-  // These are the FPGA AEC targets sent to I2C, not sensor-register readback.
+  // MT9 fields use sensor status/manual readback when mt9_ae.present.
   uint16_t exposure_lines[4]{};          // target exposure, in rows
   double   exposure_time[4]{};           // seconds = exposure_lines * Tline
   double   camera_temperature[4]{};      // Celsius; AR0234 unavailable = NaN
@@ -14873,6 +14874,14 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
         const int imu_end_col =
             kMetaImuBaseCol + prof.imu_samples_per_frame * kImuWordsPerSample;
         const int gnss_end_col = prof.gnss_base_col + 23;
+        int mt9_ext_slots = 0, mt9_pps_entries = -1;
+        fs.mt9_ae = {};
+        if (!IsSmartSensProfile(prof)) {
+          for (int p=0; p<4; ++p) {
+            fs.exposure_lines[p]=0;
+            fs.exposure_time[p]=fs.camera_gain[p]=fs.isp_camera_gain[p]=0;
+          }
+        }
         // The SmartSens marker itself selects either the 81-column legacy
         // layout or the 135-column v5 layout, so validate against the largest
         // supported layout before reading the marker. MT9 keeps its GNSS bound.
@@ -15067,6 +15076,10 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             fs.frame_rate = Mt9FrameRateFromMarkers(
                 meta_u(kFrameRateMarkerCol), meta_u(kImuExtInfoCol),
                 &imu_ext_slots);
+            if (ImuExtEndColForSlots(imu_ext_slots) > lo_plane->cols) {
+              fs.frame_rate = 0;
+              imu_ext_slots = 0;
+            }
           }
           // A rate switch spans one period of the slower rate.
           const int gap_frame_rate =
@@ -15307,6 +15320,14 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             }
           }
 
+          if (!IsSmartSensProfile(prof) && fs.frame_rate && lo_plane->cols>=48) {
+            fs.mt9_ae = DecodeMt9Ae(meta_u);
+            for (int p=0; p<2; ++p) {
+              fs.exposure_lines[p]=static_cast<uint16_t>(fs.mt9_ae.rows[p]);
+              fs.exposure_time[p]=fs.mt9_ae.seconds(p);
+              fs.camera_gain[p]=fs.mt9_ae.gain(p);
+            }
+          }
           fs.aec_diagnostics = DecodeSc136Aec(ver0, ver1, meta_u);
           for (int p = 0; p < 4; ++p) {
             fs.isp_camera_gain[p] = fs.camera_gain[p];
@@ -15444,14 +15465,24 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           fs.pps = PpsTimeStreamData{};
           PpsMetaBlock pps_block{};
           bool pps_row = false;
-          if (IsSmartSensProfile(prof) && lo_plane->cols >= kPpsMaxMetadataCols) {
+          // The MT9 transport has 752 columns. Require its valid rate pair
+          // as well as B5/B6 so legacy pixel data cannot enable PPS alone.
+          const bool mt9_pps = !IsSmartSensProfile(prof) && fs.frame_rate != 0 &&
+                               lo_plane->cols >= kMt9PpsMetadataCols;
+          const int pps_header = mt9_pps ? kMt9PpsImuHeaderCol : kPpsImuHeaderCol;
+          if (mt9_pps || (IsSmartSensProfile(prof) &&
+                          lo_plane->cols >= kPpsMaxMetadataCols)) {
             uint16_t w[8];
             for (int c = 0; c < 8; ++c)
               w[c] = static_cast<uint16_t>(meta_u(kPpsImageCol + c));
             pps_row = DecodePpsMetaBlock(
-                          w, static_cast<uint16_t>(meta_u(kPpsImuHeaderCol)),
+                          w, static_cast<uint16_t>(meta_u(pps_header)),
                           &pps_block) &&
                       pps_block.imu_entries <= imu_slots;
+          }
+          if (!IsSmartSensProfile(prof)) {
+            mt9_ext_slots = imu_ext_slots;
+            if (pps_row) mt9_pps_entries = pps_block.imu_entries;
           }
           frame_info.pps_confirm =
               pps_row ? (std::min)(frame_info.pps_confirm + 1, kPpsConfirmFrames)
@@ -15483,7 +15514,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           auto pps_slot_ns = [&](int i) -> int64_t {
             if (!pps_ok || !frame_info.pps_have_sec || i >= pps_block.imu_entries)
               return 0;
-            const int c = kPpsImuHeaderCol + 1 + 2 * i;
+            const int c = pps_header + 1 + 2 * i;
             const int w0 = meta_u(c);
             const uint32_t sub = (static_cast<uint32_t>(w0 & 0xff) << 16) |
                                  static_cast<uint32_t>(meta_u(c + 1));
@@ -15866,8 +15897,10 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           // frame_rate is non-zero only after the column-160/161 markers match.
           // meta_u is out of scope here; the images still hold the original bytes.
           // GNSS columns 48..70 are present on both M150 and M60.
-          RepairMt9MetadataRows(fs.left_image, prof.meta_row, fs.frame_rate != 0);
-          RepairMt9MetadataRows(fs.right_image, prof.meta_row, fs.frame_rate != 0);
+          RepairMt9MetadataRows(fs.left_image, prof.meta_row, fs.frame_rate != 0,
+                                mt9_ext_slots, mt9_pps_entries, fs.mt9_ae.present);
+          RepairMt9MetadataRows(fs.right_image, prof.meta_row, fs.frame_rate != 0,
+                                mt9_ext_slots, mt9_pps_entries, fs.mt9_ae.present);
         }
 
         {
