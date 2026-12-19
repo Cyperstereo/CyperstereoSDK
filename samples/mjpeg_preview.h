@@ -40,8 +40,10 @@ class MjpegPreview {
   using SetHandler = std::function<void(const std::string &, const std::string &)>;
   using UyvyToBgr = void (*)(const cv::Mat &, cv::Mat &);
 
-  MjpegPreview(int port, int max_fps, UyvyToBgr to_bgr, SetHandler on_set)
-      : max_fps_(max_fps > 0 ? max_fps : 10),
+  MjpegPreview(int port, int max_fps, UyvyToBgr to_bgr, SetHandler on_set,
+               int image_count = 4)
+      : image_count_(image_count),
+        max_fps_(max_fps > 0 ? max_fps : 10),
         to_bgr_(to_bgr),
         on_set_(std::move(on_set)) {
     listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
@@ -281,9 +283,10 @@ class MjpegPreview {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq);
         const std::string v = eq == std::string::npos ? "" : kv.substr(eq + 1);
-        if (k == "view")
-          view_ = std::atoi(v.c_str());
-        else if (k == "q")
+        if (k == "view") {
+          const int requested = std::atoi(v.c_str());
+          view_ = requested >= 1 && requested <= image_count_ ? requested : 0;
+        } else if (k == "q")
           quality_ = (std::max)(10, (std::min)(100, std::atoi(v.c_str())));
         else if (k == "fps")
           max_fps_ = (std::max)(1, (std::min)(30, std::atoi(v.c_str())));
@@ -330,7 +333,12 @@ class MjpegPreview {
     --viewers_;
   }
 
-  static std::string Page() {
+  std::string Page() const {
+    std::string buttons;
+    for (int i = 1; i <= image_count_; ++i) {
+      const std::string id = std::to_string(i);
+      buttons += "<button onclick=\"v(" + id + ")\">image" + id + "</button>\n";
+    }
     return R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <title>Cyperstereo ISP live preview</title>
 <style>
@@ -347,11 +355,8 @@ ISP:
 <button onclick="s('isp','ab')" title="alternate frames, left HW / right SW">A/B</button>
 <button onclick="s('save',1)" title="dump RAW + ISP jobs for offline replay">Save RAW</button>
 &nbsp;View:
-<button onclick="v(0)">2x2</button>
-<button onclick="v(1)">image1</button>
-<button onclick="v(2)">image2</button>
-<button onclick="v(3)">image3</button>
-<button onclick="v(4)">image4</button>
+<button onclick="v(0)">All</button>
+)HTML" + buttons + R"HTML(
 &nbsp;<label><input type="checkbox" id="full" onchange="f()">1:1</label>
 &nbsp;JPEG q:
 <button onclick="s('q',80)">80</button>
@@ -370,6 +375,7 @@ setInterval(function(){fetch('/status').then(function(r){return r.text();})
 )HTML";
   }
 
+  const int image_count_;
   int listen_fd_ = -1;
   std::atomic<int> max_fps_;
   std::atomic<int> quality_{90};

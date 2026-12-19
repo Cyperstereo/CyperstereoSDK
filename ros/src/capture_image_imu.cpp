@@ -176,13 +176,14 @@ int main(int argc, char *argv[]) {
   const int process_cameras =
       cyperstereo::SmartSensProcessedCameraCount(serial_num, num_cameras);
   const bool is_bayer = cyperstereo::IsSmartSensProfile(profile);
-  // S6/A6 serial = six-image FPGA build (column 0 is the same as the quad).
+  // S5/S6/A6 serial = six-image FPGA build (column 0 is the same as the quad).
   const bool six_image = IsSixImageSerial(serial_num);
+  const int output_count = CameraOutputCount(serial_num, num_cameras);
   ROS_INFO("camera: %s  serial: %s  %dx%d@%d  cameras: %d%s",
            profile.name,
            serial_num.empty() ? "(none)" : serial_num.c_str(),
            profile.frame_width, profile.frame_height, profile.fps,
-           CameraModeImageCount(six_image, process_cameras),
+           output_count,
            (process_cameras == 1 && num_cameras > 1)
                ? "  process: C1 only (S1 color SKU)"
                : (process_cameras == 3 && num_cameras > 3) ? "  show: C1/C2/C4"
@@ -208,7 +209,7 @@ int main(int argc, char *argv[]) {
   Bgr8MessagePool color_pool[6];
   IspProcessor isp(CameraBgrIspMode()), half_isp(isp.mode());
   std::unique_ptr<SixCameraIspProcessor> six_isp;
-  const bool use_six_scheduler = isp.UsesFastBalanced() &&
+  const bool use_six_scheduler = output_count == 6 && isp.UsesFastBalanced() &&
       !FastEnvTruthy("CYPERSTEREO_DISABLE_SIX_CAMERA_ISP");
   cv::Mat half_raw[4];
   HalfResIspPlanes half_planes;
@@ -267,7 +268,7 @@ int main(int argc, char *argv[]) {
         IsSmartSensHalfResLaneLayout(six_image,
                                     static_cast<int>(hardware_version),
                                     static_cast<int>(software_version));
-    const int output_cameras = half_res_lanes ? 6 : process_cameras;
+    const int output_cameras = half_res_lanes ? output_count : process_cameras;
     sensor_msgs::ImagePtr messages[6];
     if (is_bayer) {
       cv::Mat color[6];
@@ -284,18 +285,15 @@ int main(int argc, char *argv[]) {
             c56_gain.data());
         const int *half_order = SixImageHalfOutputOrder(hardware_version);
         if (!six_announced) {
-          const char *mode =
-              CameraModeName(static_cast<int>(hardware_version), true);
-          ROS_INFO("%s six-image output: /cam0..5/image_raw = C1, C2 full, "
-                   "C%dh C%dh C%dh C%dh half-width/half-height",
-                   mode ? mode : "SmartSens", halves.camera[half_order[0]],
-                   halves.camera[half_order[1]], halves.camera[half_order[2]],
-                   halves.camera[half_order[3]]);
+          const char *mode = CameraModeNameForSerial(
+              static_cast<int>(hardware_version), serial_num);
+          ROS_INFO("%s: /cam0..%d/image_raw (2 full, %d half-size)",
+              mode ? mode : "SmartSens", output_cameras - 1, output_cameras - 2);
           six_announced = true;
         }
         // Headers onto the message buffers of /cam2../cam5, indexed by half.
         cv::Mat half_color[4];
-        for (int i = 0; i < 4; ++i) half_color[half_order[i]] = color[2 + i];
+        for (int i = 0; i < output_cameras - 2; ++i) half_color[half_order[i]] = color[2 + i];
         half_planes.Split(left_front_image, right_front_image, half_raw);
         const double half_nr = half_planes.NrGainScale();
         const bool half_tall = half_planes.demosaic_first;
@@ -309,17 +307,17 @@ int main(int argc, char *argv[]) {
         // RK3576 runs the six images as one ISP39 batch; the CPU ISP runs
         // them where there is no hardware ISP or it does not take the batch.
         const bool on_hardware =
-            isp.ApplyHardwareWith(jobs, 2, half_isp, jobs + 2, 4);
+            isp.ApplyHardwareWith(jobs, 2, half_isp, jobs + 2, output_cameras - 2);
         if (!on_hardware && use_six_scheduler) {
           if (!six_isp) six_isp.reset(new SixCameraIspProcessor());
           six_isp->Apply(jobs);
         } else if (!on_hardware) {
           isp.ApplyParallel(jobs, 2);
-          half_isp.ApplyParallel(jobs + 2, 4);
+          half_isp.ApplyParallel(jobs + 2, output_cameras - 2);
         }
         OrientSixImageHalves(hardware_version, half_raw, half_color,
                              ar0234_fpga_oriented);
-        for (int i = 0; i < 4; ++i) color[2 + i] = half_color[half_order[i]];
+        for (int i = 0; i < output_cameras - 2; ++i) color[2 + i] = half_color[half_order[i]];
       } else {
         cv::Mat *raws[4] = {&left_image, &right_image, &left_front_image, &right_front_image};
         cv::Mat *colors[4] = {&color[0], &color[1], &color[2], &color[3]};

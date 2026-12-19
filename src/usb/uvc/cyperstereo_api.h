@@ -464,7 +464,7 @@ static constexpr int kAr0234UxgaFrameWidth = kAr0234UxgaCamWidth * 2;
 static constexpr int kAr0234UxgaFrameWidthStereo = kAr0234UxgaCamWidth;
 static constexpr int kAr0234UxgaFrameHeight = 1200;
 
-// Six-image half lanes (S6/A6 serials; see smartsens_metadata.h): split the
+// Six-image half lanes (S5/S6/A6 serials; see smartsens_metadata.h): split the
 // two full-width "third/fourth" planes into the four horizontally binned
 // camera images, output order lane2 left, lane2 right, lane3 left, lane3
 // right (C3h C4h C5h C6h on V1.6, C1h C2h C3h C4h on the default board).
@@ -731,7 +731,7 @@ struct CameraProfile {
   int gnss_base_col;
 };
 
-// SmartSens serial layout: S0xxxxxx=quad, S6xxxxxx=six-camera,
+// SmartSens serial layout: S0xxxxx=quad, S5xxxxx=five, S6xxxxx=six,
 // S1xxxxxx=mono color (C1 only), and S2xxxxxx=stereo.  All use 1280-pixel
 // SC136HGS planes; the UVC
 // transport is 2560 wide for four byte lanes (C1/C2/C4/C3) and 1280 wide
@@ -742,10 +742,15 @@ static constexpr CameraProfile kProfileSmartSensQuad{
     kFx3FrameFps, 4, kSmartSensCamWidth, kFx3FrameHeight - 1,
     kSmartSensLegacyImuSamplesPerFrame, 72};
 
-// S6 six-image SC136HGS: same 2560x1024 transport as the quad. num_cameras
+// S5/S6 packed SC136HGS: same 2560x1024 transport as the quad. num_cameras
 // counts byte lanes; lanes 2/3 carry four half images. hardware_version is
 // only the starting guess: column 0 (02 default board / 04 V1.6) is latched
 // from the first frame, and the name is refined with it.
+static constexpr CameraProfile kProfileSmartSensFive{
+    "SC136HGS(five)", kSmartSensHardwareVersion, kSmartSensSoftwareVersion7,
+    kFx3FrameWidth, kFx3FrameHeight, kFx3FrameFps, 4, kSmartSensCamWidth,
+    kFx3FrameHeight - 1, kSmartSensLegacyImuSamplesPerFrame, 72};
+
 static constexpr CameraProfile kProfileSmartSensSix{
     "SC136HGS(six)", kSmartSensHardwareVersion, kSmartSensSoftwareVersion7,
     kFx3FrameWidth, kFx3FrameHeight, kFx3FrameFps, 4, kSmartSensCamWidth,
@@ -845,9 +850,10 @@ inline const CameraProfile &SelectSmartSensBySerial(
   const int override_count = CameraCountOverride();
   const int camera_count =
       override_count ? override_count : SmartSensCameraCountFromSerial(serial_num);
-  // S6 is an SC136HGS six-image unit even if an old UVC descriptor also
+  // S5 and S6 use SC136HGS packing even if an old UVC descriptor also
   // advertises another size. S0 stays the quad. Column 0 (02 / 04) only
   // names the board; the serial decides the lane layout.
+  if (camera_count == 5) return kProfileSmartSensFive;
   if (camera_count == 6) return kProfileSmartSensSix;
   // Older AR0234 units reuse the S-prefixed serials; only the advertised UVC
   // size tells them apart from SC136HGS.
@@ -1121,7 +1127,7 @@ struct FrameStreamData {
   // each has its own exposure length, so each midpoint differs.
   double   image_midpoint_timestamp[4]{};
 
-  // V1.6 six-image (S6/A6 serial with 04/07 or 05/07): AE telemetry of the
+  // V1.6 six-image (S5/S6/A6 serial with 04/07 or 05/07): AE telemetry of the
   // two cameras that exist only as half images, index 0 = C5, 1 = C6
   // (metadata columns 132..138).
   // C3/C4 use the arrays above (display planes 3/2).  All zero otherwise.
@@ -14899,7 +14905,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           // The hardware family fixes the plane size negotiated at open, so
           // only the software version and the board code of the same sensor
           // family (02<->04, 03<->05) may change at run time. Quad versus
-          // six-image is fixed by the serial (S0/A0 vs S6/A6).
+          // six-image is fixed by the serial (S0/A0 vs S5/S6/A6).
           if (IsSmartSensProfile(prof) &&
               SensorFamilyHardwareVersion(ver0) ==
                   SensorFamilyHardwareVersion(prof.hardware_version) &&
@@ -14908,7 +14914,6 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                 ver1 != frame_info.profile.software_version) {
               const bool hardware_changed =
                   ver0 != frame_info.profile.hardware_version;
-              const bool six_image = IsSixImageSerial(fs.serial_num);
               frame_info.profile.hardware_version = ver0;
               frame_info.profile.software_version = ver1;
               // Leave an S2/S1 name alone; quad and six-image SKUs take the
@@ -14927,10 +14932,11 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                   !triple && serial_cameras != 1 && serial_cameras != 2;
               if (lane_sku &&
                   (hardware_changed ||
+                   frame_info.profile.name == kProfileSmartSensFive.name ||
                    frame_info.profile.name == kProfileSmartSensSix.name ||
                    frame_info.profile.name == kProfileAr0234Six.name ||
                    frame_info.profile.name == kProfileAr0234UxgaSix.name)) {
-                if (const char *mode = CameraModeName(ver0, six_image, uxga))
+                if (const char *mode = CameraModeNameForSerial(ver0, fs.serial_num, uxga))
                   frame_info.profile.name = mode;
               }
               std::cout << "[api] SmartSens firmware from metadata: "
@@ -14938,7 +14944,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               if (triple)
                 std::cout << frame_info.profile.name;
               else if (const char *mode =
-                           CameraModeName(ver0, six_image, uxga))
+                           CameraModeNameForSerial(ver0, fs.serial_num, uxga))
                 std::cout << mode;
               std::cout << std::endl;
             }
@@ -15265,7 +15271,8 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               (meta_u(kSixCamC56MarkerCol) >> 8) == kSixCamC56MarkerHigh) {
             const int marker = meta_u(kSixCamC56MarkerCol);
             fs.c56_telemetry_valid = true;
-            for (int c = 0; c < 2; ++c) {
+            const int extra_cameras = CameraOutputCount(fs.serial_num, 4) - 4;
+            for (int c = 0; c < extra_cameras; ++c) {
               fs.c56_present[c] = ((marker >> c) & 1) != 0;
               const int lines = meta_u(kSixCamC56ExposureCol + c);
               fs.c56_exposure_lines[c] = static_cast<uint16_t>(lines);

@@ -201,7 +201,7 @@ static IspMode ConfigureCaptureIsp(bool use_fast_balanced,
 
 // Six-camera C5/C6 AE telemetry copied out of the framestream under its lock.
 struct C56Telemetry {
-  bool valid{false};
+  int count{0};
   uint16_t exposure_lines[2]{};
   double exposure_time[2]{};
   double camera_gain[2]{};
@@ -214,7 +214,7 @@ static void LogCaptureDiagnostics(
     double image_timestamp, const double exposure_time[4],
     const uint16_t exposure_lines[4], const double camera_gain[4],
     const double digital_gain[4], const double camera_temperature[4],
-    const C56Telemetry &c56,
+    const C56Telemetry &c56, bool v16_packed,
     const cyperstereo::IMUStreamData &imu_data,
     const cyperstereo::GNSSStreamData &gnss_data,
     const cyperstereo::FrameInfo &frame_info, TicToc &frame_timer,
@@ -286,11 +286,15 @@ static void LogCaptureDiagnostics(
       capture_log << std::fixed << std::setprecision(6)
                   << "[cam] frame_end_ts=" << image_timestamp << '\n';
       for (int i = 0; i < num_cameras; ++i) {
-        log_camera(kCameraNames[i], exposure_time[i], exposure_lines[i],
-                   camera_gain[i], digital_gain[i], camera_temperature[i]);
+        // USB telemetry is C1,C2,C4,C3. Packed V1.6 preview is C1,C2,C3h,C4h.
+        const bool half = v16_packed && i >= 2;
+        const int p = half ? 5 - i : i;
+        const char *label = half ? (i == 2 ? "image3(C3h)" : "image4(C4h)") : kCameraNames[i];
+        log_camera(label, exposure_time[p], exposure_lines[p],
+                   camera_gain[p], digital_gain[p], camera_temperature[p]);
       }
       static const char *const kC56Names[2] = {"image5(C5)", "image6(C6)"};
-      for (int c = 0; c < 2 && c56.valid; ++c) {
+      for (int c = 0; c < c56.count; ++c) {
         log_camera(kC56Names[c], c56.exposure_time[c], c56.exposure_lines[c],
                    c56.camera_gain[c], c56.digital_gain[c],
                    c56.camera_temperature[c]);
@@ -540,13 +544,14 @@ static int run(int argc, char *argv[]) {
   const int num_cameras = profile.num_cameras;
   const int process_cameras =
       cyperstereo::SmartSensProcessedCameraCount(serial_num, num_cameras);
-  // S6/A6 serial = six-image FPGA build (column 0 is the same as the quad).
+  // S5/S6/A6 serial = six-image FPGA build (column 0 is the same as the quad).
   const bool six_image = cyperstereo::IsSixImageSerial(serial_num);
+  const int output_count = cyperstereo::CameraOutputCount(serial_num, num_cameras);
   std::cout << "camera: " << profile.name << "  serial: "
             << (serial_num.empty() ? "(none)" : serial_num) << "  "
           << profile.frame_width << "x" << profile.frame_height << "@"
           << profile.fps << "  cameras: "
-          << cyperstereo::CameraModeImageCount(six_image, process_cameras);
+          << output_count;
   if (process_cameras == 1 && num_cameras > 1)
     std::cout << "  process: C1 only (S1 color SKU)";
   else if (process_cameras == 3 && num_cameras > 3)
@@ -647,7 +652,7 @@ static int run(int argc, char *argv[]) {
       use_fast_balanced, use_uyvy422, show_preview, capture_log_every,
       left_color.step[0], process_cameras);
   IspProcessor isp(isp_mode);
-  // Six-image firmware (S6/A6 serial) packs four half-width binned cameras
+  // Six-image firmware (S5/S6/A6 serial) packs four half-width binned cameras
   // into image3/image4.  A second processor keeps those halves on their own
   // AWB/exposure state so C1/C2's full-width state is not overwritten.
   IspProcessor half_isp(isp_mode);
@@ -683,7 +688,7 @@ static int run(int argc, char *argv[]) {
                            : value == "ab" ? kLiveAb : kLiveSw;
           else if (key == "save")
             live_save = true;
-        }));
+        }, output_count));
     if (!live_preview->ok()) live_preview.reset();
   }
   double live_isp_ms[2] = {0.0, 0.0};  // [0] SW, [1] HW
@@ -793,8 +798,9 @@ static int run(int argc, char *argv[]) {
               frame_info.framestream.camera_temperature[i];
         }
         const auto &fs = frame_info.framestream;
-        c56.valid = fs.c56_telemetry_valid;
-        for (int c = 0; c < 2; ++c) {
+        if (fs.c56_telemetry_valid && output_count > 4)
+          c56.count = output_count - 4;
+        for (int c = 0; c < c56.count; ++c) {
           c56.exposure_lines[c] = fs.c56_exposure_lines[c];
           c56.exposure_time[c] = fs.c56_exposure_time[c];
           c56.camera_gain[c] = fs.c56_camera_gain[c];
@@ -831,6 +837,7 @@ static int run(int argc, char *argv[]) {
     }
 
     bool six_this_frame = false;
+    bool v16_packed = false;
 #if defined(CYPERSTEREO_RK_HW_ISP)
     if (live_preview) {
       const int b = live_backend.load();
@@ -875,12 +882,13 @@ static int run(int argc, char *argv[]) {
             c56.camera_gain);
         if (!half_res_announced) {
           std::cout << "[half-res] " << hardware_version << "/"
-                    << software_version << " six-image "
+                    << software_version << " " << output_count << "-image "
                     << (IsAr0234FamilyHardware(static_cast<int>(hardware_version))
                             ? "AR0234" : "SC136HGS")
                     << ": split image3/image4 -> C" << halves.camera[0]
                     << "h/C" << halves.camera[1] << "h/C" << halves.camera[2]
-                    << "h/C" << halves.camera[3] << "h "
+                    << (output_count == 6 ? "h/C" + std::to_string(halves.camera[3]) : "")
+                    << "h "
                     << half_color[0].cols << "x" << half_color[0].rows
                     << (half_planes.demosaic_first
                             ? " (demosaic " : " (RAW vbin ")
@@ -889,19 +897,19 @@ static int run(int argc, char *argv[]) {
                     << (half_planes.demosaic_first ? " rows after demosaic)" : ")")
                     << std::endl;
           half_res_announced = true;
-          if (show_preview && n_windows != 6) {
+          if (show_preview && n_windows != output_count) {
             cv::destroyWindow("image3");
             cv::destroyWindow("image4");
             window_names = kHalfWindowNames;
-            n_windows = 6;
-            for (int i = 2; i < 6; ++i) {
+            n_windows = output_count;
+            for (int i = 2; i < n_windows; ++i) {
               cv::namedWindow(window_names[i], cv::WINDOW_AUTOSIZE);
               preview_visible_seen[i] = false;
               preview_autosize_seen[i] = false;
             }
           }
         }
-        const bool ar0234_six = use_six_scheduler &&
+        const bool ar0234_six = output_count == 6 && use_six_scheduler &&
             IsAr0234FamilyHardware(static_cast<int>(hardware_version));
         half_planes.Split(left_front_image, right_front_image, half_raw);
         const BayerConversion *cam_bayer = halves.bayer;
@@ -941,16 +949,15 @@ static int run(int argc, char *argv[]) {
             six_isp->Apply(jobs);
           }
         } else {
-          isp.ApplyParallelWith(full_jobs, 2, half_isp, half_jobs, 4);
+          isp.ApplyParallelWith(full_jobs, 2, half_isp, half_jobs, output_count - 2);
         }
         {
-          // The six ISP inputs of --save-at, replayable by isp_quad_bench
-          // six (a half carries its NR scale and half-height flag).
+          // Dump only active ISP inputs, including per-half gain and height flags.
           static const bool dump_six_jobs =
               std::getenv("CYPERSTEREO_DUMP_ISP_JOBS") != nullptr;
           if (dump_six_jobs && save_at >= 0 && count == save_at) {
             std::ofstream jobs_file("isp_jobs_" + std::to_string(count) + ".txt");
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < output_count; ++i) {
               const IspFrameJob &j = i < 2 ? full_jobs[i] : half_jobs[i - 2];
               const std::string file = "isp_raw_" + std::to_string(count) +
                                        "_" + (i < 2 ? "full" : "half") +
@@ -968,7 +975,7 @@ static int run(int argc, char *argv[]) {
                           << (j.half_height ? 1 : 0);
               jobs_file << '\n';
             }
-            std::cout << "[save] isp_jobs_" << count << ".txt (six-image)"
+            std::cout << "[save] isp_jobs_" << count << ".txt (" << output_count << "-image)"
                       << std::endl;
           }
         }
@@ -976,9 +983,11 @@ static int run(int argc, char *argv[]) {
                              ar0234_fpga_oriented);
         // V1.6: half_isp slots 2/3 are physical C5/C6, same digital exposure
         // as image1.
-        if (halves.camera[2] == 5) {
+        v16_packed = halves.camera[2] == 5;
+        if (v16_packed) {
           c56.digital_gain[0] = six_this_frame ? six_isp->DigitalGain(4) : half_isp.DigitalGain(2);
-          c56.digital_gain[1] = six_this_frame ? six_isp->DigitalGain(5) : half_isp.DigitalGain(3);
+          if (output_count == 6)
+            c56.digital_gain[1] = six_this_frame ? six_isp->DigitalGain(5) : half_isp.DigitalGain(3);
         }
       } else if (process_cameras >= 4) {
         isp.ApplyParallel({
@@ -1012,9 +1021,9 @@ static int run(int argc, char *argv[]) {
       }
       isp_ms = proc.toc();
       
-      // Six-image mode shows/saves C1, C2 and the four half images; otherwise
+      // Packed mode shows/saves C1, C2 and three or four half images; otherwise
       // the four full planes.
-      const int n_images = half_res_lanes ? 6 : process_cameras;
+      const int n_images = half_res_lanes ? output_count : process_cameras;
       const cv::Mat *color_images[6] = {
           &left_color, &right_color, &left_front_color, &right_front_color,
           nullptr, nullptr};
@@ -1033,7 +1042,7 @@ static int run(int argc, char *argv[]) {
       }
       if (half_res_lanes) {
         const int *half_order = SixImageHalfOutputOrder(hardware_version);
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < n_images - 2; ++i) {
           const int h = half_order[i];
           color_images[2 + i] = &half_color[h];
           raw_images[2 + i] = &half_raw[h];
@@ -1179,11 +1188,14 @@ static int run(int argc, char *argv[]) {
       // Diagnostic plane order remains C1,C2,C4,C3.
       const int slots[4] = {0, 1, 3, 2};
       for (int i = 0; i < 4; ++i) digital_gain[i] = six_isp->DigitalGain(slots[i]);
+    } else if (v16_packed) {
+      digital_gain[2] = half_isp.DigitalGain(1);
+      digital_gain[3] = half_isp.DigitalGain(0);
     }
     LogCaptureDiagnostics(
         count, capture_log_every, process_cameras, is_smartsens, image_timestamp,
         exposure_time, exposure_lines, camera_gain, digital_gain,
-        camera_temperature, c56, imu_data, gnss_data, frame_info, t_frame,
+        camera_temperature, c56, v16_packed, imu_data, gnss_data, frame_info, t_frame,
         capture_log);
     frame_time.Add(isp_ms, frame_work.toc(), period_ms);
     ++count;
