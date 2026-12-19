@@ -15,6 +15,9 @@ add_test(NAME pps_sensor_time COMMAND pps_sensor_time_test)
 add_executable(camera_layout_test camera_layout_test.cc)
 add_test(NAME camera_layout COMMAND camera_layout_test)
 
+add_executable(stream_watchdog_test stream_watchdog_test.cc)
+add_test(NAME stream_watchdog COMMAND stream_watchdog_test)
+
 # Optional private capture fixtures are never committed to the repository.
 set(CYPERSTEREO_CAPTURE_FIXTURES "" CACHE PATH "Directory containing probe-* raw captures")
 if(CYPERSTEREO_CAPTURE_FIXTURES)

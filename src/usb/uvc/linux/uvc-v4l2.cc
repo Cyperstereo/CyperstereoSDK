@@ -16,6 +16,7 @@
 
 #include "../uvc.h"
 #include "../thread_priority.h"
+#include "stream_watchdog.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -56,10 +57,7 @@ namespace uvc {
 // keeps the polling thread responsive while not burning CPU.
 #define UVC_V4L2_SELECT_TIMEOUT_US 100000
 
-// How many consecutive select() timeouts (with no dequeued frame) are tolerated
-// before declaring a stream timeout.  5 * 100ms = 0.5s: a healthy 30fps stream
-// never goes silent for 500ms, so this cannot false-positive, and it cuts the
-// outage from ~2.3s (old 2s window) to ~0.8s including the restart itself.
+// The general watchdog tolerates five empty polls and fires on the sixth.
 #define NO_DATA_MAX_COUNT 5
 #define LIVING_MAX_COUNT 9000
 
@@ -363,6 +361,11 @@ struct device {
   std::mutex device_mutex; // 新增互斥锁
   
   int no_data_count = 0;
+  FastStreamWatchdog fast_watchdog;
+  const bool fast_watchdog_enabled = [] {
+    const char *v = std::getenv("CYPERSTEREO_UVC_FAST_WATCHDOG");
+    return v && strcmp(v, "1") == 0;
+  }();
   int living_count = 0;
   std::atomic<bool> stop{false};
 
@@ -794,6 +797,7 @@ struct device {
   // All stream restarts funnel through here so the wedged-driver escalation
   // sees every attempt regardless of which detector triggered it.
   void restart_stream() {
+    fast_watchdog.reset();
     eproto_storm_since = {};
     // Rate limit with exponential backoff: each attempt sets up 32 x 5 MB
     // of kernel buffers; on a wedged device an unthrottled retry loop
@@ -1285,6 +1289,7 @@ struct device {
       } else {
         const auto streamon_t1 = diag_clock::now();
         capture_start_time = streamon_t1;
+        fast_watchdog.reset();
         last_dqbuf_time = {};
         is_capturing = true;
         log_host_uvc_env(ms_between(streamon_t0, streamon_t1));
@@ -1343,6 +1348,7 @@ struct device {
     // no_data_count, producing spurious "stream time out" warnings during the
     // restart transition.
     if (fd == -1 || !is_capturing) {
+      fast_watchdog.reset();
       no_data_count = 0;
       // Not capturing: sleep so this loop cannot hot-spin at SCHED_FIFO
       // priority, then keep retrying recovery here (nothing else would).
@@ -1416,14 +1422,23 @@ struct device {
     FD_ZERO(&fds);
     FD_SET(fd, &fds);
 
-    if (select(fd + 1, &fds, NULL, NULL, &tv) < 0) {
+    const auto requested_us = tv.tv_usec;
+    const int ready = select(fd + 1, &fds, NULL, NULL, &tv);
+    const bool early_restart = fast_watchdog_enabled && fast_watchdog.on_poll(
+        ready, requested_us, !stop && light_restart_enabled && fps == 30 &&
+        eproto_storm_since.time_since_epoch().count() == 0 &&
+        restart_begin_time.time_since_epoch().count() == 0 &&
+        restarts_since_frame == 0 && !fx3_unresponsive && !kernel_bufs_stuck);
+    if (ready < 0) {
       if (errno == EINTR)
         return;
       // fd may have just been closed by stop_capture(); don't treat this as a
       // stream stall, just exit this iteration quietly.
       if (errno == EBADF)
         return;
-      std::cout << "select" << std::endl;
+      std::cout << "select: " << strerror(errno) << std::endl;
+      sleep_for_milliseconds(1);
+      return;
     }
 
     if (FD_ISSET(fd, &fds)) {
@@ -1537,6 +1552,7 @@ struct device {
         const bool flag_error = (buf.flags & V4L2_BUF_FLAG_ERROR) != 0;
         const bool short_frame =
             full_frame_bytes > 0 && buf.bytesused < full_frame_bytes;
+        if (flag_error || short_frame) fast_watchdog.reset();
 
         // Restart artifacts: our own STREAMOFF/ON (watchdog or storm
         // recovery) cancels all queued buffers, which then come back as a
@@ -1711,6 +1727,7 @@ struct device {
                   static_cast<const uint8_t *>(buffers[buf.index].start),
                   buf.bytesused, static_cast<size_t>(width) * 2,
                   slip_payload_bytes, &flagged, &checked)) {
+            fast_watchdog.reset();
             ++slip_frame_count;
             ++slip_consecutive;
             if (slip_consecutive <= 3 || slip_frame_count % 100 == 0) {
@@ -1746,6 +1763,12 @@ struct device {
                     << "  (total_bad=" << bad_frame_count << ")" << std::endl;
           bad_suppressed = 0;
         }
+      }
+
+      if (fast_watchdog_enabled && light_restart_enabled &&
+          capture_start_time.time_since_epoch().count() != 0 &&
+          fast_watchdog.on_good_frame(fps, ms_between(capture_start_time, last_dqbuf_time))) {
+        std::cout << "[v4l2] 30fps fast watchdog armed (2 x 100 ms)" << std::endl;
       }
 
       if (callback) {
@@ -1799,9 +1822,11 @@ struct device {
       no_data_count++;
     }
 
-    if (no_data_count > NO_DATA_MAX_COUNT) {
+    if (!stop && (early_restart || no_data_count > NO_DATA_MAX_COUNT)) {
       no_data_count = 0;
       living_count = 0;
+      if (early_restart)
+        std::cout << "[v4l2] fast watchdog: 2 consecutive timeouts" << std::endl;
       std::cout << " failed: v4l2 get stream time out, Try to reboot!" << std::endl;
       print_stall_diagnosis();
       restart_stream();
@@ -2312,6 +2337,7 @@ static uint32_t get_cid(Option option) {
       return V4L2_CID_CONTRAST;
     default:
       std::cout << "No v4l2 cid for" << std::endl;
+      return 0;
   }
 }
 
