@@ -1,0 +1,261 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		FB617D40D49B116BA3207347 /* main.mm */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.cpp.objcpp;
+			path = main.mm;
+			sourceTree = "<group>";
+		};
+		62911D9A4BEB047302130AEB /* CYSource.mm */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.cpp.objcpp;
+			path = CYSource.mm;
+			sourceTree = "<group>";
+		};
+		B59D0B372DDCF1423D56E1B6 /* CYSource.h */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.c.h;
+			path = CYSource.h;
+			sourceTree = "<group>";
+		};
+		B526F6A7DE5A8FE7FA4E2E16 /* Frame.hpp */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.cpp.h;
+			path = Frame.hpp;
+			sourceTree = "<group>";
+		};
+		93AB918C138F298537A41B36 /* Recorder.hpp */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.cpp.h;
+			path = Recorder.hpp;
+			sourceTree = "<group>";
+		};
+		7B594B6DB375E1BF3F23CDD6 /* Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = Info.plist;
+			sourceTree = "<group>";
+		};
+		F5F791519182475C96E968EC /* UIKit.framework */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = wrapper.framework;
+			name = UIKit.framework;
+			path = System/Library/Frameworks/UIKit.framework;
+			sourceTree = SDKROOT;
+		};
+		D15996FEF0A897BCD1CE4896 /* Foundation.framework */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = wrapper.framework;
+			name = Foundation.framework;
+			path = System/Library/Frameworks/Foundation.framework;
+			sourceTree = SDKROOT;
+		};
+		9FB613251C9FFC1B2BFC078E /* AVFoundation.framework */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = wrapper.framework;
+			name = AVFoundation.framework;
+			path = System/Library/Frameworks/AVFoundation.framework;
+			sourceTree = SDKROOT;
+		};
+		0CD810F410AA1AE857ABC822 /* CoreMedia.framework */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = wrapper.framework;
+			name = CoreMedia.framework;
+			path = System/Library/Frameworks/CoreMedia.framework;
+			sourceTree = SDKROOT;
+		};
+		E7E58E0C62F2F29BCCAA075A /* CoreVideo.framework */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = wrapper.framework;
+			name = CoreVideo.framework;
+			path = System/Library/Frameworks/CoreVideo.framework;
+			sourceTree = SDKROOT;
+		};
+		08E0412E896E7AA8AC667305 /* CoreGraphics.framework */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = wrapper.framework;
+			name = CoreGraphics.framework;
+			path = System/Library/Frameworks/CoreGraphics.framework;
+			sourceTree = SDKROOT;
+		};
+		CC8F89A7C06D4C839D79362E /* build main.mm */ = {
+			isa = PBXBuildFile;
+			fileRef = FB617D40D49B116BA3207347;
+		};
+		626E12F2B6C3D6E3C5186C29 /* build CYSource.mm */ = {
+			isa = PBXBuildFile;
+			fileRef = 62911D9A4BEB047302130AEB;
+		};
+		A1E870F92D524F987515ED38 /* build UIKit.framework */ = {
+			isa = PBXBuildFile;
+			fileRef = F5F791519182475C96E968EC;
+		};
+		6042BF9CDB569E5C887E8997 /* build Foundation.framework */ = {
+			isa = PBXBuildFile;
+			fileRef = D15996FEF0A897BCD1CE4896;
+		};
+		0CBA9C5EA88693C676CB35B8 /* build AVFoundation.framework */ = {
+			isa = PBXBuildFile;
+			fileRef = 9FB613251C9FFC1B2BFC078E;
+		};
+		845022A526C39ECCDF714C01 /* build CoreMedia.framework */ = {
+			isa = PBXBuildFile;
+			fileRef = 0CD810F410AA1AE857ABC822;
+		};
+		C6D1825361E3A5BA32200C69 /* build CoreVideo.framework */ = {
+			isa = PBXBuildFile;
+			fileRef = E7E58E0C62F2F29BCCAA075A;
+		};
+		0796FC7D3B85A53637613829 /* build CoreGraphics.framework */ = {
+			isa = PBXBuildFile;
+			fileRef = 08E0412E896E7AA8AC667305;
+		};
+		2EB56BE3C2D93CDAB0C52E67 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (CC8F89A7C06D4C839D79362E,626E12F2B6C3D6E3C5186C29);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AF39DD055C3EF8226FBE929D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A1E870F92D524F987515ED38,6042BF9CDB569E5C887E8997,0CBA9C5EA88693C676CB35B8,845022A526C39ECCDF714C01,C6D1825361E3A5BA32200C69,0796FC7D3B85A53637613829);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		87DF60DE337FB58864343E39 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		7D1043473D55BFA90E8530D3 /* app */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = Cyperstereo.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		FBDC4F23F93125BBEEAE800C /* products */ = {
+			isa = PBXGroup;
+			children = (7D1043473D55BFA90E8530D3);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		F6FA465455A1A9CAA7985487 /* libs */ = {
+			isa = PBXGroup;
+			children = (F5F791519182475C96E968EC,D15996FEF0A897BCD1CE4896,9FB613251C9FFC1B2BFC078E,0CD810F410AA1AE857ABC822,E7E58E0C62F2F29BCCAA075A,08E0412E896E7AA8AC667305);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		80655DA8D80AAAF92CE5357E /* tree */ = {
+			isa = PBXGroup;
+			children = (FB617D40D49B116BA3207347,62911D9A4BEB047302130AEB,B59D0B372DDCF1423D56E1B6,B526F6A7DE5A8FE7FA4E2E16,93AB918C138F298537A41B36,7B594B6DB375E1BF3F23CDD6,F6FA465455A1A9CAA7985487,FBDC4F23F93125BBEEAE800C);
+			sourceTree = "<group>";
+		};
+		1B3101D4D9833BAEE68C9905 /* globalDebug */ = {
+			isa = XCBuildConfiguration;
+			name = Debug;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_ARC = "YES";
+				CLANG_ENABLE_MODULES = "YES";
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CLANG_CXX_LIBRARY = "libc++";
+				GCC_ENABLE_CPP_EXCEPTIONS = "YES";
+				GCC_ENABLE_OBJC_EXCEPTIONS = "YES";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				SDKROOT = "iphoneos";
+				GCC_OPTIMIZATION_LEVEL = "0";
+				DEBUG_INFORMATION_FORMAT = "dwarf";
+			};
+		};
+		4979D669F87078EEF047CCBB /* ipadDebug */ = {
+			isa = XCBuildConfiguration;
+			name = Debug;
+			buildSettings = {
+				PRODUCT_NAME = "Cyperstereo";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.cyperstereo.ipad.capture";
+				INFOPLIST_FILE = "Info.plist";
+				GENERATE_INFOPLIST_FILE = "NO";
+				CODE_SIGN_STYLE = "Automatic";
+				TARGETED_DEVICE_FAMILY = "2";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = "NO";
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = "NO";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+			};
+		};
+		434B580DD610D421374EDD27 /* globalRelease */ = {
+			isa = XCBuildConfiguration;
+			name = Release;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_ARC = "YES";
+				CLANG_ENABLE_MODULES = "YES";
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CLANG_CXX_LIBRARY = "libc++";
+				GCC_ENABLE_CPP_EXCEPTIONS = "YES";
+				GCC_ENABLE_OBJC_EXCEPTIONS = "YES";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				SDKROOT = "iphoneos";
+				GCC_OPTIMIZATION_LEVEL = "3";
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+			};
+		};
+		6B20A1D3071F4C5F2041E8FE /* ipadRelease */ = {
+			isa = XCBuildConfiguration;
+			name = Release;
+			buildSettings = {
+				PRODUCT_NAME = "Cyperstereo";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.cyperstereo.ipad.capture";
+				INFOPLIST_FILE = "Info.plist";
+				GENERATE_INFOPLIST_FILE = "NO";
+				CODE_SIGN_STYLE = "Automatic";
+				TARGETED_DEVICE_FAMILY = "2";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = "NO";
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = "NO";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+			};
+		};
+		9027CC5A2C1321DE60A2D71C /* global */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (1B3101D4D9833BAEE68C9905,434B580DD610D421374EDD27);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		DCD0D39D2F5938C4A78C0C57 /* ipad */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (4979D669F87078EEF047CCBB,6B20A1D3071F4C5F2041E8FE);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		9252DC26BDE42EBD3BCD8877 /* Cyperstereo */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DCD0D39D2F5938C4A78C0C57;
+			buildPhases = (2EB56BE3C2D93CDAB0C52E67,AF39DD055C3EF8226FBE929D,87DF60DE337FB58864343E39);
+			buildRules = ();
+			dependencies = ();
+			name = Cyperstereo;
+			productName = Cyperstereo;
+			productReference = 7D1043473D55BFA90E8530D3;
+			productType = "com.apple.product-type.application";
+		};
+		98F54143AB4E86B28C3AFEE0 /* project */ = {
+			isa = PBXProject;
+			buildConfigurationList = 9027CC5A2C1321DE60A2D71C;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en,Base,);
+			mainGroup = 80655DA8D80AAAF92CE5357E;
+			productRefGroup = FBDC4F23F93125BBEEAE800C;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (9252DC26BDE42EBD3BCD8877);
+		};
+	};
+	rootObject = 98F54143AB4E86B28C3AFEE0;
+}

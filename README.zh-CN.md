@@ -1,5 +1,7 @@
 [English](README.md) | 简体中文
 
+[iPadOS USB 直连采集与保存](ios/README.md) · 适用于 USB-C iPad，需验证原始帧格式。
+
 # 文档
 使用指南与数据说明。
 * 简体中文：[![](https://img.shields.io/badge/Download-HTML-blue.svg?style=flat)](https://readthedocs.org/projects/cyperstereo-sdk-docs-zh-cn/downloads/htmlzip/latest/) [![](https://img.shields.io/badge/Online-HTML-blue.svg?style=flat)](https://cyperstereo-sdk-docs-zh-cn.readthedocs.io/zh-cn/latest/)

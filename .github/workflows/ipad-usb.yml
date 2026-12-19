@@ -1,0 +1,53 @@
+name: iPad USB capture
+on:
+  push:
+    branches: [feature/ios-capture-save]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # An Intel Mac can cross-compile the same arm64 iPhoneOS target.
+    runs-on: ${{ contains(github.event.head_commit.message, '[intel-mac]') && 'macos-15-intel' || 'macos-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ios
+            src/usb/uvc
+            tests
+      - name: Run frame and recording tests
+        run: |
+          cmake -S ios -B build-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-tests
+          ctest --test-dir build-tests --output-on-failure
+      - name: Build unsigned iPad app
+        run: |
+          set -eo pipefail
+          xcodebuild -version
+          xcodebuild -project ios/Cyperstereo.xcodeproj -scheme Cyperstereo \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ipad" CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R "$RUNNER_TEMP/ipad/Build/Products/Release-iphoneos/Cyperstereo.app" Payload/
+          plutil -lint Payload/Cyperstereo.app/Info.plist
+          plist=Payload/Cyperstereo.app/Info.plist
+          test "$(plutil -extract UIDeviceFamily.0 raw "$plist")" = 2
+          ! plutil -extract UIDeviceFamily.1 raw "$plist" >/dev/null 2>&1 || exit 1
+          plutil -extract NSCameraUsageDescription raw "$plist"
+          ! plutil -extract NSLocalNetworkUsageDescription raw "$plist" >/dev/null 2>&1 || exit 1
+          lipo -verify_arch arm64 Payload/Cyperstereo.app/Cyperstereo
+          zip -qry Cyperstereo-iPad-unsigned.ipa Payload
+          shasum -a 256 Cyperstereo-iPad-unsigned.ipa > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cyperstereo-iPad-unsigned
+          path: |
+            Cyperstereo-iPad-unsigned.ipa
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
