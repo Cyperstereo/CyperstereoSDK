@@ -1,5 +1,7 @@
 [English](README.md) | 简体中文
 
+[iPadOS USB 直连采集与保存](ios/README.md) · 适用于 USB-C iPad，需验证原始帧格式。
+
 # 文档
 使用指南与数据说明。
 * 简体中文：[![](https://img.shields.io/badge/Download-HTML-blue.svg?style=flat)](https://readthedocs.org/projects/cyperstereo-sdk-docs-zh-cn/downloads/htmlzip/latest/) [![](https://img.shields.io/badge/Online-HTML-blue.svg?style=flat)](https://cyperstereo-sdk-docs-zh-cn.readthedocs.io/zh-cn/latest/)
@@ -285,6 +287,17 @@ macOS 后端会过滤已知坏帧模式以及无效或非单调的元数据，�
 也不代表已经根治底层 USB、系统或设备问题。日志分别统计 `received`、`delivered`、
 `rejected`、`avf_dropped` 和 `restarts`；`observed_hz` 是回调到达频率，不保证等于可用
 图像的输出吞吐率。
+
+### Linux V4L2 在 30 fps 下的停流恢复
+
+采集前设置 `CYPERSTEREO_UVC_FAST_WATCHDOG=1` 启用快速恢复，默认关闭。
+启用轻量重启时，启动或重启满一秒后收到首个有效的 30 fps 帧，快速检测才会生效。
+此后连续两次 100 ms 等待超时即请求轻量重启，原有检测在第六次超时时触发。
+信号中断和 EPROTO 短轮询会打断连续计数。遇到坏帧、短帧或载荷错序后，
+需重新收到有效帧才会启用快速检测。重试限流和失败回退逻辑保持不变。
+
+持续停流时可缩短等待时间，原本能在 200 ms 后自行恢复的短暂停顿也可能触发重启。
+已丢失的数据无法找回。此开关不改变 USB 固件、线程优先级或系统回写阈值。
 
 ## 测试
 

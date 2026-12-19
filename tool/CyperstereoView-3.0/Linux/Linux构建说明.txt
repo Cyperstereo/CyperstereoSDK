@@ -1,6 +1,6 @@
-Cyperstereo View 3.0 Linux 版（20261216）
+Cyperstereo View 3.0 Linux 版（20261217）
 
-本地 SDK af94a345 加五目改动。支持 S5 五目及 S2M 双目灰度。已交叉编译并检查归档、ELF 和依赖，尚未在 Linux 上实机验证。请整包解压保留权限。
+本地 SDK af94a345 增加 M150 双目曝光和增益显示，保留 S5 五目及 S2M 双目灰度支持。已交叉编译并检查归档、ELF 和依赖，尚未在 Linux 上实机验证。请整包解压保留权限。
 文件：CyperstereoView-3.0-linux-x86_64-ubuntu16.04-24.04.tar.gz
 
 目标平台为 Ubuntu 16.04、18.04、20.04、22.04、24.04（x86_64），

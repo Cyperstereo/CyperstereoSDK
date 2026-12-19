@@ -59,6 +59,7 @@ struct ImageRecord {
   std::array<bool, 4> fpga_bayer_nr{};
   RawTelemetrySnapshot raw_telemetry{};
   bool recycle_raw = false;
+  Mt9Ae mt9{};
 };
 std::queue<ImageRecord> IMAGE;
 std::queue<std::vector<cv::Mat>> RECYCLED_RAW;  // guarded by m_buf; at most 8 sets
@@ -93,7 +94,7 @@ void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
                 const std::array<bool, 4> &fpga_bayer_nr,
                  const RawTelemetrySnapshot &raw_telemetry,
                 int process_cameras,
-                std::vector<cv::Mat>& images);
+                std::vector<cv::Mat>& images, const Mt9Ae &mt9);
 void InputIMU(const PpsSample &time, double gyro_x, double gyro_y, double gyro_z, double acc_x, double acc_y, double acc_z);
 void InputGNSS(const cyperstereo::GNSSStreamData &gnss);
 
@@ -193,6 +194,7 @@ int main(int argc, char *argv[]) {
     std::array<bool, 4> fpga_bayer_nr{};
     cyperstereo::IMUStreamData imu_data{};
     PpsTimeStreamData pps{};
+    Mt9Ae mt9;
     cyperstereo::GNSSStreamData gnss_data{};
 
     {
@@ -218,6 +220,7 @@ int main(int argc, char *argv[]) {
       }
       imu_data = frame_info.framestream.imu;
       pps = frame_info.framestream.pps;
+      mt9 = frame_info.framestream.mt9_ae;
       gnss_data = frame_info.framestream.gnss;
     }
     lidar.NoteCameraTime(image_timestamp);
@@ -232,7 +235,7 @@ int main(int argc, char *argv[]) {
       images.push_back(right_front_image);
     InputIMAGE(PpsSample::Image(pps, image_timestamp), hardware_version, software_version,
                camera_gain, c56_gain, fpga_bayer_nr, raw_telemetry, process_cameras,
-               images);
+               images, mt9);
     // Selected AR0234 planes now belong to the save queue. Give capture the
     // recycled/empty planes before the next swap; it must never overwrite an
     // input still being read by the ISP. Skipped frames retain their buffers.
@@ -300,7 +303,7 @@ void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
                  const std::array<bool, 4> &fpga_bayer_nr,
                  const RawTelemetrySnapshot &raw_telemetry,
                  int process_cameras,
-                 std::vector<cv::Mat>& images) {
+                 std::vector<cv::Mat>& images, const Mt9Ae &mt9) {
     // SC136 / AR0234 are saved at the sensor frame rate, which is 30 Hz on
     // the quad firmware. MT9V034 keeps the historical one-frame-in-three
     // selection. The decision is made before copying RAW. IMU and GNSS are
@@ -315,6 +318,7 @@ void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
     ImageRecord record{
         time, hardware_version, software_version, camera_gain,
         c56_gain, process_cameras, {}, fpga_bayer_nr, raw_telemetry};
+    record.mt9 = mt9;
     record.recycle_raw = IsAr0234FamilyHardware(static_cast<int>(hardware_version)) &&
         !FastEnvTruthy("CYPERSTEREO_SAVE_COPY_RAW");
     if (record.recycle_raw) {
@@ -378,6 +382,7 @@ void DataFlow(int output_count) {
               << " saturation=" << IspSaturation() << std::endl;
   }
   PpsCsv pps_csv("pps_sensor_time.csv");
+  std::ofstream ae;
   while (true) {
       std::queue<ImuRecord> imu_data;
       std::queue<ImageRecord> image_data;
@@ -597,6 +602,30 @@ void DataFlow(int output_count) {
         }
         if (saved)
           pps_csv.Image(image_key, record.time);
+        if (saved && record.mt9.present) {
+          const auto &a = record.mt9;
+          if (!ae.is_open()) {
+            std::ifstream prior("mt9_exposure.csv", std::ios::binary | std::ios::ate);
+            const bool empty = !prior || prior.tellg() == std::streampos(0);
+            prior.close();
+            ae.open("mt9_exposure.csv", std::ios::app);
+            if (empty) ae << "image_key,seq_mod256,snapshot,c1_led_ticks_10ns,"
+                             "left_c2_rows,left_ms,left_gain,left_bin,right_c1_rows,right_ms,right_gain,right_bin\n";
+          }
+          ae << image_key << ',' << a.sequence << ',' << a.snapshot << ',';
+          if (a.led_ticks) ae << a.led_ticks;
+          for (int p=0; p<2; ++p) {
+            if (!a.rows[p]) { ae << ",,,,"; continue; }
+            ae << ',' << a.rows[p] << ',' << std::fixed << std::setprecision(6)
+               << a.seconds(p)*1000.0 << ',' << a.gain(p) << ',';
+            if (a.bin[p]>=0) ae << a.bin[p];
+          }
+          ae << std::endl;
+          if (!ae && !pps_error) {
+            std::cerr << "[save] mt9_exposure.csv write failed" << std::endl;
+            pps_error = true;
+          }
+        }
         // All ISP workers and PNG writers have joined before recycling.
         if (record.recycle_raw) {
           std::lock_guard<std::mutex> lock(m_buf);

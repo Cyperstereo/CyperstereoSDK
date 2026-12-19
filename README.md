@@ -1,5 +1,7 @@
 English | [简体中文](README.zh-CN.md)
 
+[USB capture and recording for USB-C iPad](ios/README.md) · Requires native packed camera frames.
+
 # Documentations
 guide doc and data spec.
 * zh-Hans: [![](https://img.shields.io/badge/Download-HTML-blue.svg?style=flat)](https://readthedocs.org/projects/cyperstereo-sdk-docs-zh-cn/downloads/htmlzip/latest/) [![](https://img.shields.io/badge/Online-HTML-blue.svg?style=flat)](https://cyperstereo-sdk-docs-zh-cn.readthedocs.io/zh-cn/latest/)
@@ -311,6 +313,21 @@ guarantee detection of all corruption or fix the underlying USB/OS/device
 cause. Logs distinguish `received`, `delivered`, `rejected`, `avf_dropped` and
 `restarts`; `observed_hz` measures callback arrivals, not guaranteed usable
 output throughput.
+
+### Linux V4L2 recovery at 30 fps
+
+Set `CYPERSTEREO_UVC_FAST_WATCHDOG=1` before starting capture to opt in.
+The default remains off. With light restart enabled, the first valid 30 fps
+frame at least one second after STREAMON arms the watchdog. Two consecutive
+100 ms select timeouts then request a light restart. The ordinary watchdog
+fires on the sixth timeout. Interrupted polls and short EPROTO waits break
+the streak. Bad, short or out-of-order buffers disarm it until a valid frame.
+Retry backoff and the existing fallback paths still apply.
+
+This shortens the wait during a persistent stall. A transient stall that
+would recover on its own after 200 ms may now trigger a restart. Missing
+frames cannot be recovered. The setting does not change USB firmware,
+thread priorities or system writeback limits.
 
 ## Tests
 

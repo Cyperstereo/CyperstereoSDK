@@ -2,3 +2,5 @@
 /.conda-macos/
 /samples/build-macos*/
 /tests/build*/
+
+/ios/build*/

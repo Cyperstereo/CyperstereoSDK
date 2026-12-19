@@ -290,8 +290,50 @@ inline int FrameRateFromMarker(int marker_word) {
 
 // MT9V034 bitstreams with host-selectable rate use the same columns 160/161
 // with column 161 = {0x04, n}: their extension follows four legacy slots
-// (columns 5..40) and is used at 30 Hz and below.
+// (columns 5..40). The fast IMU layout uses 52 extensions at every rate.
+// MT9V034 telemetry v1, words 41..47. Display order is C2, C1.
+// Zero readings mean unavailable. The pulse width is an independent C1
+// measurement; keep it separate from the sensor's AEC status registers.
+struct Mt9Ae {
+  bool present{}, snapshot{};
+  int sequence{}, led_ticks{};  // 10 ns ticks
+  int rows[2]{}, gain_code[2]{}, bin[2]{-1,-1};
+  double seconds(int p) const { return rows[p] * 0.000031165; }
+  double gain(int p) const {
+    const int x = gain_code[p];
+    return (x < 32 ? x : (x & ~1)) / 16.0;
+  }
+};
+template<class ReadWord> inline Mt9Ae DecodeMt9Ae(ReadWord word) {
+  Mt9Ae a;
+  if (word(41)!=0xd934 || (word(43)>>8)!=0xa1 || (word(45)>>8)!=0xa2 ||
+      !(word(47)&0x80)) return a;
+  a.present = true;
+  a.sequence = word(47)>>8;
+  a.snapshot = (word(47)&0x40)!=0;
+  if (word(47)&0x20) a.led_ticks = ((word(47)&31)<<16) | word(46);
+  for (int p=0; p<2; ++p) {
+    const int off=44-2*p, rows=word(off)&511, code=word(off+1)&127;
+    if (!(word(off+1)&128) || rows<1 || rows>481 || code<16 || code>64) continue;
+    a.rows[p]=rows;
+    a.gain_code[p]=code;
+    const int bin=word(off)>>9;
+    if (bin<=64) a.bin[p]=bin;
+  }
+  return a;
+}
+
 static constexpr int kMt9LegacyImuSamplesPerFrame = 4;
+static constexpr int kMt9FastImuExtSlots = 52;
+static constexpr int kMt9PpsImuHeaderCol = 634;
+static constexpr int kMt9MaxImuSlots =
+    kMt9LegacyImuSamplesPerFrame + kMt9FastImuExtSlots;
+static constexpr int kMt9PpsMetadataCols =
+    kMt9PpsImuHeaderCol + 1 + 2 * kMt9MaxImuSlots;
+static_assert(kImuExtBaseCol + kMt9FastImuExtSlots * kImuWordsPerSample <=
+                  kMt9PpsImuHeaderCol &&
+              kMt9MaxImuSlots <= kImuMaxSamplesPerFrame &&
+              kMt9PpsMetadataCols <= 752, "MT9 metadata bounds");
 
 // Extension IMU slot count from the column-161 word (0 when absent/invalid).
 // The high byte is the legacy slot count of the layout.
@@ -316,16 +358,18 @@ inline int ImuExtEndColForSlots(int ext_slots) {
 
 // MT9V034 rate markers. The MT9 version marker is unchanged (old SDKs keep
 // working), so older bitstreams carry image pixels at columns 160/161: accept
-// only the exact pair the FPGA writes, extension on at 30 Hz and below.
+// only exact legacy markers or the fast 52-slot variant.
 // Returns the rate (0 when absent) and sets *ext_slots.
 inline int Mt9FrameRateFromMarkers(int marker_word, int info_word,
                                    int *ext_slots) {
   *ext_slots = 0;
   const int fps = FrameRateFromMarker(marker_word);
   if (fps == 0) return 0;
-  const int expect_ext = fps <= 30 ? kImuExtMaxSamplesPerFrame : 0;
-  if (info_word != ((kMt9LegacyImuSamplesPerFrame << 8) | expect_ext)) return 0;
-  *ext_slots = expect_ext;
+  const int legacy_ext = fps <= 30 ? kImuExtMaxSamplesPerFrame : 0;
+  const int n = info_word & 0xff;
+  if ((info_word >> 8) != kMt9LegacyImuSamplesPerFrame ||
+      (n != legacy_ext && n != kMt9FastImuExtSlots)) return 0;
+  *ext_slots = n;
   return fps;
 }
 
@@ -565,7 +609,7 @@ struct PpsMetaBlock {
   bool imu_underrun;
 };
 
-// cols148_155 = metadata words 148..155, header = word 1026.
+// cols148_155 = metadata words 148..155, header = word 1026 (MT9 uses 634).
 inline bool DecodePpsMetaBlock(const uint16_t cols148_155[8], uint16_t header,
                                PpsMetaBlock *b) {
   const uint16_t *w = cols148_155;

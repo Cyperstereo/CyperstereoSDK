@@ -214,7 +214,7 @@ static void LogCaptureDiagnostics(
     double image_timestamp, const double exposure_time[4],
     const uint16_t exposure_lines[4], const double camera_gain[4],
     const double digital_gain[4], const double camera_temperature[4],
-    const C56Telemetry &c56, bool v16_packed,
+    const C56Telemetry &c56, const Mt9Ae &mt9, bool v16_packed,
     const cyperstereo::IMUStreamData &imu_data,
     const cyperstereo::GNSSStreamData &gnss_data,
     const cyperstereo::FrameInfo &frame_info, TicToc &frame_timer,
@@ -300,6 +300,16 @@ static void LogCaptureDiagnostics(
                    c56.camera_temperature[c]);
       }
       capture_log.flags(log_flags);
+    } else if (mt9.present) {
+      capture_log << "[mt9] seq=" << mt9.sequence
+                  << " snapshot=" << mt9.snapshot << " C1_led_ticks_10ns=" << mt9.led_ticks << '\n';
+      for (int i=0; i<2; ++i) {
+        capture_log << (i ? "  image2(R,C1)" : "  image1(L,C2)");
+        if (!mt9.rows[i]) capture_log << "  AE unavailable\n";
+        else capture_log << std::setprecision(4) << "  exp=" << mt9.seconds(i)*1000.0
+                         << "ms (" << mt9.rows[i] << " lines)  gain=" << mt9.gain(i)
+                         << "x  bin=" << mt9.bin[i] << '\n';
+      }
     }
   }
 
@@ -766,6 +776,7 @@ static int run(int argc, char *argv[]) {
     bool fpga_bayer_nr[4]{};
     double camera_temperature[4]{};
     C56Telemetry c56;
+    Mt9Ae mt9;
     RawTelemetrySnapshot raw_telemetry;
     uint32_t hardware_version = 0;
     bool ar0234_fpga_oriented = false;
@@ -776,6 +787,7 @@ static int run(int argc, char *argv[]) {
 
     {
       image_timestamp = frame_info.framestream.image_timestamp;
+      mt9 = frame_info.framestream.mt9_ae;
       raw_telemetry = frame_info.framestream.raw_telemetry;
       hardware_version = frame_info.framestream.hardware_version;
       ar0234_fpga_oriented = frame_info.framestream.ar0234_fpga_oriented;
@@ -1195,7 +1207,7 @@ static int run(int argc, char *argv[]) {
     LogCaptureDiagnostics(
         count, capture_log_every, process_cameras, is_smartsens, image_timestamp,
         exposure_time, exposure_lines, camera_gain, digital_gain,
-        camera_temperature, c56, v16_packed, imu_data, gnss_data, frame_info, t_frame,
+        camera_temperature, c56, mt9, v16_packed, imu_data, gnss_data, frame_info, t_frame,
         capture_log);
     frame_time.Add(isp_ms, frame_work.toc(), period_ms);
     ++count;
