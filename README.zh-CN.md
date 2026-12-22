@@ -66,6 +66,31 @@ cmake -DTARGET_BOARD=generic ..        # 通用 ARMv8-A + NEON，不做特定 CP
 make
 ```
 
+## AR0234 软件 ISP
+
+`CYPERSTEREO_AR0234_HIGH_PRECISION_ISP` **默认关闭**，保留原版 FastBalanced 的画面和计算量。需要更强的降噪和边缘增强时，在 SDK 根目录单独编译高精度版。
+
+```sh
+cmake -S samples -B samples/build/ar0234_high_precision -DCMAKE_BUILD_TYPE=Release -DCYPERSTEREO_AR0234_HIGH_PRECISION_ISP=ON
+cmake --build samples/build/ar0234_high_precision --config Release --target capture_image_imu save_image_imu
+```
+
+ROS1 和 ROS2 可传入同一项 CMake 参数。Android 在 `android/local.properties` 中设置 `ar0234.highPrecisionIsp=ON` 后重新编译。自行集成时，所有包含 SDK 头文件的编译单元应统一定义 `CYPERSTEREO_AR0234_HIGH_PRECISION_ISP=1`。同一构建目录可重新配置为 `OFF` 并编译以恢复默认版。
+
+此选项适用于 AR0234 的 FastBalanced 软件 ISP，包括 1920×1080、1600×1200 和对应的六目半幅图。Bayer 降噪时保留同色像素差值，最后一次对称舍入。FPGA 已降噪的通道跳过软件 Bayer 降噪。亮度处理根据增益和显示曝光平滑平坦区域，用两个尺度的局部对比度增强弱轮廓并限制过冲。只使用当前帧，RAW、时间戳、输出尺寸和位深保持不变。质量参考模式和 Rockchip 硬件 ISP 使用各自的处理流程。
+
+高精度版在输出时按实际采样位置插值亮度引导系数和色度，逐像素计算色调，减少渐变区域的 4×4 亮度块和 2×2 色块。BGR 与 UYVY 使用同一套重建算法，额外计算会增加处理耗时。
+
+对比时请固定照明、曝光和增益，以 100% 尺寸查看彩色 PNG。高精度版启动前可设置 `CYPERSTEREO_AR0234_LUMA=0` 临时关闭整套增强，移除变量后重启恢复。旧版色调模式和显式跳过亮度降噪时也会关闭增强。默认版无法通过环境变量打开增强。
+
+可在 SDK 根目录运行离线回归测试。测试会同时构建默认版和高精度版，用合成的 1080p Bayer 渐变图检查 2 像素和 4 像素周期的网格跳变，并逐字节核对 UYVY 与 BGR 转码结果。
+
+```sh
+cmake -S tests -B tests/build-ar0234 -DCMAKE_BUILD_TYPE=Release -DCYPERSTEREO_TEST_AR0234_LUMA=ON
+cmake --build tests/build-ar0234 --config Release --target ar0234_stock_test ar0234_luma_test
+ctest --test-dir tests/build-ar0234 -C Release -R "^ar0234_" --output-on-failure
+```
+
 ## Rockchip 硬件 ISP
 
 在 RK3576 和 RK3588 上，samples（`capture_image_imu`、`save_image_imu`）、ROS 和 ROS 2 默认使用硬件 ISP，六目同样适用。在板子上直接编译即可；交叉编译时传入 `-DTARGET_BOARD=rk3576` 或 `-DTARGET_BOARD=rk3588`。其他板子以及 x86 Linux、Windows、macOS 使用软件 ISP。

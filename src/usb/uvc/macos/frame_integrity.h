@@ -52,7 +52,10 @@ class FrameIntegrityGuard {
 
     // Transport width counts YUY2 pixels (2 bytes); the camera's metadata words
     // occupy byte lanes 0/1 of each 2- or 4-byte sensor pixel in the last row.
-    if (height == 1024 && (width == 2560 || width == 1280)) {
+    if (height == kSc133FrameHeight && width == 2560) {
+      lanes_ = 4;
+      sensor_family_ = kSc133HardwareVersion;
+    } else if (height == 1024 && (width == 2560 || width == 1280)) {
       lanes_ = width == 2560 ? 4 : 2;
       sensor_family_ = kSmartSensHardwareVersion;
     } else if ((height == 1080 && (width == 3840 || width == 1920)) ||
@@ -97,6 +100,10 @@ class FrameIntegrityGuard {
       if (SensorFamilyHardwareVersion(hardware) != sensor_family_ ||
           !IsSupportedSmartSensFirmware(hardware, software)) {
         result.reason = "metadata-marker";
+        return result;
+      }
+      if (sensor_family_ == kSc133HardwareVersion && !ValidSc133Frame(word)) {
+        result.reason = "sc133-frame-status";
         return result;
       }
       const std::uint64_t half_days = word(2);

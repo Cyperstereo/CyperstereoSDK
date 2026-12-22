@@ -520,7 +520,7 @@ static int run(int argc, char *argv[]) {
   const bool requested_uyvy422 =
       output_request == CaptureColorOutput::kUyvy422Bt601FullRange ||
       (output_request == CaptureColorOutput::kAuto && kAutoUsesUyvy422);
-  const bool use_uyvy422 = use_fast_balanced && requested_uyvy422;
+  bool use_uyvy422 = use_fast_balanced && requested_uyvy422;
   if (!use_fast_balanced &&
       output_request == CaptureColorOutput::kUyvy422Bt601FullRange) {
     std::cerr << "[output] --output-yuv422 is available only with the "
@@ -549,6 +549,9 @@ static int run(int argc, char *argv[]) {
       cyperstereo::uvc::get_serial_number(*cyperstereo_device);
   const cyperstereo::CameraProfile &profile =
       cyperstereo::SelectProfile(serial_num, *cyperstereo_device);
+  const bool sc133_mono = cyperstereo::IsSc133Serial(serial_num) &&
+                          cyperstereo::IsMonoSensorSerial(serial_num);
+  if (sc133_mono) use_uyvy422 = false;
   frame_info.Init(profile);
   frame_info.framestream.serial_num = serial_num;
   const int num_cameras = profile.num_cameras;
@@ -807,7 +810,8 @@ static int run(int argc, char *argv[]) {
           isp_camera_gain[i] = frame_info.framestream.isp_camera_gain[i];
           fpga_bayer_nr[i] = frame_info.framestream.fpga_bayer_nr[i];
           camera_temperature[i] =
-              frame_info.framestream.camera_temperature[i];
+              IsSc133FamilyHardware(hardware_version) ? std::numeric_limits<double>::quiet_NaN()
+                                                    : frame_info.framestream.camera_temperature[i];
         }
         const auto &fs = frame_info.framestream;
         if (fs.c56_telemetry_valid && output_count > 4)
@@ -817,7 +821,8 @@ static int run(int argc, char *argv[]) {
           c56.exposure_time[c] = fs.c56_exposure_time[c];
           c56.camera_gain[c] = fs.c56_camera_gain[c];
           c56.digital_gain[c] = 1.0;
-          c56.camera_temperature[c] = fs.c56_camera_temperature[c];
+          c56.camera_temperature[c] = IsSc133FamilyHardware(hardware_version)
+              ? std::numeric_limits<double>::quiet_NaN() : fs.c56_camera_temperature[c];
         }
       }
       imu_data = frame_info.framestream.imu;
@@ -878,7 +883,11 @@ static int run(int argc, char *argv[]) {
           IsSmartSensHalfResLaneLayout(six_image,
                                        static_cast<int>(hardware_version),
                                        static_cast<int>(software_version));
-      if (process_cameras <= 1) {
+      if (sc133_mono) {
+        cv::Mat *raw[4] = {&left_image, &right_image, &left_front_image, &right_front_image};
+        cv::Mat *out[4] = {&left_color, &right_color, &left_front_color, &right_front_color};
+        RenderSc133Mono(hardware_version, half_res_lanes, raw, out, half_raw, half_color);
+      } else if (process_cameras <= 1) {
         // S1: C1-only color SKU. Unused FX3 lanes are not ISP'd.
         isp.ApplyParallel({
             {left_image, left_color, "cam1", isp_camera_gain[0], image1_bayer,
@@ -896,7 +905,7 @@ static int run(int argc, char *argv[]) {
           std::cout << "[half-res] " << hardware_version << "/"
                     << software_version << " " << output_count << "-image "
                     << (IsAr0234FamilyHardware(static_cast<int>(hardware_version))
-                            ? "AR0234" : "SC136HGS")
+                            ? "AR0234" : IsSc133FamilyHardware(hardware_version) ? "SC133HGS" : "SC136HGS")
                     << ": split image3/image4 -> C" << halves.camera[0]
                     << "h/C" << halves.camera[1] << "h/C" << halves.camera[2]
                     << (output_count == 6 ? "h/C" + std::to_string(halves.camera[3]) : "")
@@ -1065,6 +1074,13 @@ static int run(int argc, char *argv[]) {
               "h";
         }
       }
+      cv::Mat visible[6];
+      if (IsSc133FamilyHardware(hardware_version)) {
+        for (int i = 0; i < n_images; ++i) {
+          visible[i] = VisibleCameraImage(*color_images[i], hardware_version);
+          color_images[i] = &visible[i];
+        }
+      }
       if (show_preview && count % kShowEvery == 0) {
         const cv::Mat *display_images[6];
         for (int i = 0; i < n_images; ++i) {
@@ -1077,7 +1093,7 @@ static int run(int argc, char *argv[]) {
         }
         for (int i = 0; i < n_images && i < n_windows; ++i)
           cv::imshow(window_names[i],
-                     show_raw ? *raw_images[i] : *display_images[i]);
+                     show_raw ? VisibleCameraImage(*raw_images[i], hardware_version) : *display_images[i]);
         preview_key = cv::waitKey(1);
       }
 #ifdef __linux__
