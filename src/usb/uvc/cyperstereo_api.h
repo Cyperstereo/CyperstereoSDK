@@ -39,6 +39,9 @@
 #include "ar0234_diagnostics.h"
 #include "ar0234_temperature.h"
 #include "ar0234_exposure_meter.h"
+#ifndef CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+#define CYPERSTEREO_AR0234_HIGH_PRECISION_ISP 0
+#endif
 #include "raw_telemetry.h"
 #include "sc136_aec_guard.h"
 #include "isp_black_level.h"
@@ -330,6 +333,13 @@ CYPERSTEREO_VOP_SHIFT(v_uint32x4)
 CYPERSTEREO_VOP_SHIFT(v_int16x8)
 CYPERSTEREO_VOP_SHIFT(v_int32x4)
 #undef CYPERSTEREO_VOP_SHIFT
+#endif
+
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+// The luma kernel also needs the OpenCV 4.11+ intrinsic operators above.
+CYPERSTEREO_END_NAMESPACE
+#include "ar0234_luma.h"
+CYPERSTEREO_BEGIN_NAMESPACE
 #endif
 
 static inline void DeinterleaveFourPlanes(
@@ -679,6 +689,28 @@ inline void OrientSixImageHalves(uint32_t hardware_version, cv::Mat raw[4],
   }
 }
 
+// Keep all 960 rows in the USB buffer and present rows 0..958 to applications.
+// Packed C3..C6 lanes have no metadata and are already 640x480 after binning.
+inline cv::Mat VisibleCameraImage(const cv::Mat &image, int hardware_version) {
+  return IsSc133FamilyHardware(hardware_version) && image.rows == kSc133FrameHeight
+             ? image.rowRange(0, kSc133FrameHeight - 1) : image;
+}
+
+// H0M/H6M: no Bayer processing. Average adjacent mono rows on the packed
+// lanes rather than using a colour-preserving Bayer vertical bin.
+inline void RenderSc133Mono(int hardware_version, bool packed,
+                            cv::Mat *const raw[4], cv::Mat *const output[4],
+                            cv::Mat half_raw[4], cv::Mat half_output[4]) {
+  for (int i = 0; i < (packed ? 2 : 4); ++i)
+    VisibleCameraImage(*raw[i], hardware_version).copyTo(*output[i]);
+  if (!packed) return;
+  SplitHalfResLanes(*raw[2], *raw[3], half_raw);
+  for (int i = 0; i < 4; ++i)
+    cv::resize(half_raw[i], half_output[i], cv::Size(half_raw[i].cols, half_raw[i].rows / 2),
+               0, 0, cv::INTER_AREA);
+  OrientSixImageHalves(hardware_version, half_raw, half_output);
+}
+
 static constexpr int kMt9FrameWidth = 752;
 static constexpr int kMt9FrameHeight = 480;
 static constexpr int kMt9FrameFps = 60;
@@ -737,6 +769,15 @@ struct CameraProfile {
 // transport is 2560 wide for four byte lanes (C1/C2/C4/C3) and 1280 wide
 // for the two byte lanes (C1/C2).  S1 keeps that lane layout so metadata
 // packed across C1/C2 stays readable; samples process only C1.
+static constexpr CameraProfile kProfileSc133Quad{
+    "SC133HGS(quad/06)", kSc133HardwareVersion, 7, kFx3FrameWidth,
+    kSc133FrameHeight, 30, 4, kSmartSensCamWidth, kSc133FrameHeight - 1,
+    kSmartSensLegacyImuSamplesPerFrame, 81};
+static constexpr CameraProfile kProfileSc133Six{
+    "SC133HGS(V1.6 six/07)", kSc133V16HardwareVersion, 7, kFx3FrameWidth,
+    kSc133FrameHeight, 30, 4, kSmartSensCamWidth, kSc133FrameHeight - 1,
+    kSmartSensLegacyImuSamplesPerFrame, 81};
+
 static constexpr CameraProfile kProfileSmartSensQuad{
     "SC136HGS(quad/02)", 2, 3, kFx3FrameWidth, kFx3FrameHeight,
     kFx3FrameFps, 4, kSmartSensCamWidth, kFx3FrameHeight - 1,
@@ -842,7 +883,7 @@ inline bool IsValidCyperstereoSerial(const std::string &serial_num) {
   if (serial_num.empty()) return false;
   const char c = static_cast<char>(
       std::toupper(static_cast<unsigned char>(serial_num[0])));
-  return c == 'S' || c == 'A' || c == 'C' || c == 'M';
+  return c == 'S' || c == 'A' || c == 'C' || c == 'M' || IsSc133Serial(serial_num);
 }
 
 inline const CameraProfile &SelectSmartSensBySerial(
@@ -850,6 +891,8 @@ inline const CameraProfile &SelectSmartSensBySerial(
   const int override_count = CameraCountOverride();
   const int camera_count =
       override_count ? override_count : SmartSensCameraCountFromSerial(serial_num);
+  if (IsSc133Serial(serial_num))
+    return camera_count == 6 ? kProfileSc133Six : kProfileSc133Quad;
   // S5 and S6 use SC136HGS packing even if an old UVC descriptor also
   // advertises another size. S0 stays the quad. Column 0 (02 / 04) only
   // names the board; the serial decides the lane layout.
@@ -914,7 +957,7 @@ inline const CameraProfile &SelectProfileBySerial(const std::string &serial_num)
   if (IsValidCyperstereoSerial(serial_num)) {
     const char c = static_cast<char>(
         std::toupper(static_cast<unsigned char>(serial_num[0])));
-    if (c == 'S') return SelectSmartSensBySerial(serial_num);
+    if (c == 'S' || c == 'H') return SelectSmartSensBySerial(serial_num);
     if (c == 'A') return SelectAr0234BySerial(serial_num);
     if (c == 'C') return kProfileM150;
     if (c == 'M') return kProfileM60;
@@ -933,12 +976,14 @@ inline const CameraProfile &SelectProfile(const std::string &serial_num,
   if (IsValidCyperstereoSerial(serial_num)) {
     const char c = static_cast<char>(
         std::toupper(static_cast<unsigned char>(serial_num[0])));
-    if (c == 'S') return SelectSmartSensBySerial(serial_num, &device);
+    if (c == 'S' || c == 'H') return SelectSmartSensBySerial(serial_num, &device);
     if (c == 'A') return SelectAr0234BySerial(serial_num, &device);
     if (c == 'C') return kProfileM150;
     if (c == 'M') return kProfileM60;
   }
 
+  if (uvc::has_frame_size(device, kFx3FrameWidth, kSc133FrameHeight))
+    return CameraCountOverride() == 6 ? kProfileSc133Six : kProfileSc133Quad;
   const bool has_quad =
       uvc::has_frame_size(device, kFx3FrameWidth, kFx3FrameHeight);
   const bool has_stereo =
@@ -1234,6 +1279,8 @@ struct FrameInfo {
   // and the latest image pps seconds (anchor for the IMU entries' sec[7:0]).
   int pps_confirm{0};
   bool pps_have_sec{false};
+  // Resume frame aggregation only once XU has caught up to a fresh image.
+  bool async_imu_rejoining{false};
   uint32_t pps_last_sec{0};
 
   void Init(const CameraProfile &p) {
@@ -2454,7 +2501,11 @@ static CYPERSTEREO_NOINLINE void FastBayerNrScalarTail(
     const uchar *src, const uchar *up, const uchar *down, uchar *dst,
     int begin, int end, const uchar *even_lut, const uchar *odd_lut,
     int black_level, int threshold_base, int threshold_signal_q8,
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+    int strength_q8, bool high_precision = false) {
+#else
     int strength_q8) {
+#endif
   for (int x = begin; x < end; ++x) {
     const int center = src[x];
     const int signal = (std::max)(center - black_level, 0);
@@ -2464,11 +2515,22 @@ static CYPERSTEREO_NOINLINE void FastBayerNrScalarTail(
     const int samples[4] = {src[x - 2], src[x + 2], up[x], down[x]};
     for (int sample : samples)
       sum += std::abs(sample - center) <= threshold ? sample : center;
+    const uchar *const lut = x & 1 ? odd_lut : even_lut;
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+    if (high_precision) {
+      // Keep the signed residual in eighths until after the Q8 blend.
+      // Rounding the average first loses weak corrections in dark areas.
+      const int product = (sum - 8 * center) * strength_q8;
+      const int correction = product >= 0 ? (product + 1024) >> 11
+                                          : -((-product + 1024) >> 11);
+      dst[x] = lut[center + correction];
+      continue;
+    }
+#endif
     const int filtered = (sum + 4) >> 3;
     const int delta = (filtered - center) * strength_q8;
     const int value = center +
         (delta >= 0 ? (delta + 128) >> 8 : -((-delta + 128) >> 8));
-    const uchar *const lut = x & 1 ? odd_lut : even_lut;
     dst[x] = lut[static_cast<uchar>(
         (std::max)(0, (std::min)(value, 255)))];
   }
@@ -2504,6 +2566,26 @@ inline bool FastSkipLumaNr() {
     return FastEnvTruthy("CYPERSTEREO_FAST_SKIP_LUMA_NR");
   }();
   return enabled;
+}
+
+// The detected profile is shared by SDK streams. Also check the actual
+// plane geometry so a concurrent SC136/SC133 stream stays on its own path.
+inline bool UseAr0234Luma(const cv::Size &size) {
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+  static const bool enabled = FastEnvDefaultOn("CYPERSTEREO_AR0234_LUMA");
+  if (!enabled || !FastIspAr0234Profile().load(std::memory_order_relaxed) ||
+      FastSkipLumaNr()) return false;
+  const auto matches = [&](int width, int height) {
+    return (size.width == width && size.height == height) ||
+           (size.width == width / 2 &&
+            (size.height == height / 2 || size.height == height));
+  };
+  return matches(kAr0234CamWidth, kAr0234FrameHeight) ||
+         matches(kAr0234UxgaCamWidth, kAr0234UxgaFrameHeight);
+#else
+  (void)size;
+  return false;
+#endif
 }
 
 // Factor on the guided luma-NR eps for linear (RAW) input. At 1.0 the woven
@@ -2768,7 +2850,7 @@ class WhiteBalance {
       BayerConversion bayer = BayerConversion::kColorBayerRg2Bgr) {
     CV_Assert(raw.type() == CV_8UC1);
     PrepareLutsForFrame(raw, bayer);
-    const BayerNrParams nr = MakeBayerNrParams(sensor_gain);
+    const BayerNrParams nr = MakeBayerNrParams(sensor_gain, raw);
     const int threshold_base = nr.threshold_base;
     const int threshold_signal_q8 = nr.threshold_signal_q8;
     const int strength_q8 = nr.strength_q8;
@@ -2850,6 +2932,17 @@ class WhiteBalance {
         sum = _mm256_add_epi16(sum, accepted(right));
         sum = _mm256_add_epi16(sum, accepted(above));
         sum = _mm256_add_epi16(sum, accepted(below));
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+        if (nr.high_precision) {
+          const __m256i residual =
+              _mm256_sub_epi16(sum, _mm256_slli_epi16(center, 3));
+          const __m256i p = _mm256_mullo_epi16(residual, strength16);
+          const __m256i bias = _mm256_add_epi16(
+              _mm256_set1_epi16(1024), _mm256_srai_epi16(p, 15));
+          return _mm256_add_epi16(
+              center, _mm256_srai_epi16(_mm256_add_epi16(p, bias), 11));
+        }
+#endif
         const __m256i filtered =
             _mm256_srli_epi16(_mm256_add_epi16(sum, four16), 3);
         __m256i product = _mm256_mullo_epi16(
@@ -2936,11 +3029,11 @@ class WhiteBalance {
       const cv::v_int16x8 zero_s = cv::v_setzero_s16();
       const cv::v_int16x8 pos_round = cv::v_setall_s16(128);
       const cv::v_int16x8 neg_round = cv::v_setall_s16(127);
-      const auto filter8 = [&](const cv::v_uint16x8 &center,
-                               const cv::v_uint16x8 &left,
-                               const cv::v_uint16x8 &right,
-                               const cv::v_uint16x8 &above,
-                               const cv::v_uint16x8 &below) {
+      const auto sum8 = [&](const cv::v_uint16x8 &center,
+                            const cv::v_uint16x8 &left,
+                            const cv::v_uint16x8 &right,
+                            const cv::v_uint16x8 &above,
+                            const cv::v_uint16x8 &below) {
         const cv::v_uint16x8 signal = cv::v_max(center, black) - black;
         const cv::v_uint16x8 threshold =
             base_u + ((signal * slope_u + round128_u) >> 8);
@@ -2953,7 +3046,7 @@ class WhiteBalance {
         cv::v_uint16x8 sum = center * four_u;
         sum = sum + accepted(left) + accepted(right) + accepted(above) +
               accepted(below);
-        return (sum + four_u) >> 3;
+        return sum;
       };
       const auto filter_pixels16 = [&](int offset) {
         cv::v_uint16x8 c_lo, c_hi, l_lo, l_hi, r_lo, r_hi;
@@ -2963,10 +3056,24 @@ class WhiteBalance {
         cv::v_expand(cv::v_load(src + offset + 2), r_lo, r_hi);
         cv::v_expand(cv::v_load(up + offset), u_lo, u_hi);
         cv::v_expand(cv::v_load(down + offset), d_lo, d_hi);
-        const cv::v_uint16x8 f_lo = filter8(c_lo, l_lo, r_lo, u_lo, d_lo);
-        const cv::v_uint16x8 f_hi = filter8(c_hi, l_hi, r_hi, u_hi, d_hi);
+        const cv::v_uint16x8 sum_lo = sum8(c_lo, l_lo, r_lo, u_lo, d_lo);
+        const cv::v_uint16x8 sum_hi = sum8(c_hi, l_hi, r_hi, u_hi, d_hi);
         const cv::v_int16x8 c_s_lo = cv::v_reinterpret_as_s16(c_lo);
         const cv::v_int16x8 c_s_hi = cv::v_reinterpret_as_s16(c_hi);
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+        if (nr.high_precision) {
+          const auto blend = [&](const cv::v_uint16x8 &sum,
+                                 const cv::v_int16x8 &center) {
+            const cv::v_int16x8 p =
+                (cv::v_reinterpret_as_s16(sum) - (center << 3)) * strength;
+            const cv::v_int16x8 bias = cv::v_setall_s16(1024) + (p >> 15);
+            return center + ((p + bias) >> 11);
+          };
+          return cv::v_pack_u(blend(sum_lo, c_s_lo), blend(sum_hi, c_s_hi));
+        }
+#endif
+        const cv::v_uint16x8 f_lo = (sum_lo + four_u) >> 3;
+        const cv::v_uint16x8 f_hi = (sum_hi + four_u) >> 3;
         cv::v_int16x8 p_lo =
             (cv::v_reinterpret_as_s16(f_lo) - c_s_lo) * strength;
         cv::v_int16x8 p_hi =
@@ -2990,7 +3097,11 @@ class WhiteBalance {
       FastBayerNrScalarTail(
           src, up, down, dst, x, width - 2, even_col, odd_col,
           static_cast<int>(BlackLevel()), threshold_base,
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+          threshold_signal_q8, strength_q8, nr.high_precision);
+#else
           threshold_signal_q8, strength_q8);
+#endif
       x = (std::max)(x, width - 2);
       for (; x < width; ++x) {
         dst[x] = (x & 1 ? odd_col : even_col)[src[x]];
@@ -3294,6 +3405,9 @@ class WhiteBalance {
     int threshold_base;
     int threshold_signal_q8;
     int strength_q8;
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+    bool high_precision;
+#endif
   };
 
   // White balance is estimated on every 2nd frame (see Apply); the digital
@@ -3356,7 +3470,7 @@ class WhiteBalance {
     BuildLuts(bg, rg);
   }
 
-  static BayerNrParams MakeBayerNrParams(double sensor_gain) {
+  static BayerNrParams MakeBayerNrParams(double sensor_gain, const cv::Mat &raw) {
     if (!(sensor_gain >= 1.0)) sensor_gain = 1.0;
     sensor_gain = (std::min)(sensor_gain, 8.0);
     const int t_q8 = static_cast<int>(
@@ -3365,6 +3479,18 @@ class WhiteBalance {
     out.threshold_base = 2 + ((4 - 2) * t_q8 + 128) / 256;
     out.threshold_signal_q8 =
         2 + ((3 - 2) * t_q8 + 128) / 256;
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+    out.high_precision = UseAr0234Luma(raw.size());
+    if (out.high_precision) {
+      // At 4.92x admit up to 5 DN in shadows. The largest accepted
+      // residual is 4 * (7 + 3), so its Q8 product fits signed 16 bits.
+      out.threshold_base = 3 + (4 * t_q8 + 128) / 256;
+      out.strength_q8 = 144 + (36 * t_q8 + 128) / 256;
+      return out;
+    }
+#else
+    (void)raw;
+#endif
     // OpenCV EA is slightly more sensitive to prefiltering than the HDR
     // colour-difference demosaic. Keep the blend conservative while retaining
     // enough high-gain strength to remove random RAW noise.
@@ -3574,7 +3700,11 @@ class WhiteBalance {
     // T = base + (2 or 3), so f - c lies in [floor((4 - 4T) / 8),
     // floor((4T + 4) / 8)], within [-7, 7] for T <= 14. A strength <= 256
     // keeps c + delta between c and f, so the sum needs no saturation.
-    plan.nr_table = FastBayerNrTableEnabled() && nr.threshold_base >= 0 &&
+    plan.nr_table =
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+                    !nr.high_precision &&  // Table indexes rounded averages.
+#endif
+                    FastBayerNrTableEnabled() && nr.threshold_base >= 0 &&
                     nr.threshold_base + 3 <= 14 && nr.strength_q8 >= 0 &&
                     nr.strength_q8 <= 256 &&
                     (nr.threshold_signal_q8 == 2 ||
@@ -3913,6 +4043,20 @@ class WhiteBalance {
         sum_hi = vaddw_high_u8(sum_hi, above);
         sum_lo = vaddw_u8(sum_lo, vget_low_u8(below));
         sum_hi = vaddw_high_u8(sum_hi, below);
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+        if (plan.nr.high_precision) {
+          const auto blend = [&](uint16x8_t sum, uint16x8_t c) {
+            const int16x8_t residual =
+                vreinterpretq_s16_u16(vsubq_u16(sum, vshlq_n_u16(c, 3)));
+            const int16x8_t p = vmulq_s16(residual, strength_s16);
+            // vrshr adds 1024. Subtract one for negative ties.
+            const int16x8_t correction =
+                vrshrq_n_s16(vaddq_s16(p, vshrq_n_s16(p, 15)), 11);
+            return vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(c), correction));
+          };
+          return vcombine_u8(blend(sum_lo, center_lo), blend(sum_hi, center_hi));
+        }
+#endif
         const uint16x8_t filtered_lo =
             vshrq_n_u16(vaddq_u16(sum_lo, round4_u16), 3);
         const uint16x8_t filtered_hi =
@@ -3971,7 +4115,11 @@ class WhiteBalance {
       FastBayerNrScalarTail(
           src, up, down, dst_even, x, width - 2, even_col, odd_col,
           static_cast<int>(BlackLevel()), plan.nr.threshold_base,
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+          plan.nr.threshold_signal_q8, plan.nr.strength_q8, plan.nr.high_precision);
+#else
           plan.nr.threshold_signal_q8, plan.nr.strength_q8);
+#endif
     }
     // Planar streaming is entered only for even W>=36 with the NEON LUT,
     // where the overlapping block above consumes the entire interior.
@@ -6018,7 +6166,7 @@ inline void WhiteBalance::ApplyStreamedDemosaicFrontNeon(
             (width & 3) == 0 && (height & 3) == 0);
 
   PrepareLutsForFrame(raw, bayer);
-  const BayerNrParams nr = MakeBayerNrParams(sensor_gain);
+  const BayerNrParams nr = MakeBayerNrParams(sensor_gain, raw);
   NeonWbRowPlan plan;
   const bool swap_red_blue =
       bayer == BayerConversion::kColorBayerBg2Bgr;
@@ -10591,13 +10739,192 @@ inline void FusedOutputDisplayBgr(
 #endif
 }
 
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+#if defined(CYPERSTEREO_HAVE_AVX2_OUTPUT)
+// Same Q16 reconstruction as Ar0234DisplayRows, eight pixels at a time.
+// Vertical sums fit signed words. Horizontal interpolation and the colour
+// matrix stay in dwords until the final rounded, clipped BGR components.
+CYPERSTEREO_AVX2_TARGET inline int Ar0234InteriorAvx2(
+    const uchar *py, const ushort *a0, const ushort *a1, const ushort *b0,
+    const ushort *b1, const uchar *r0, const uchar *r1, const uchar *c0,
+    const uchar *c1, int fy, int width, uchar *dst, const FastBalancedToneLuts *tone) {
+  const auto num = [](int v) CYPERSTEREO_AVX2_TARGET { return _mm256_set1_epi32(v); };
+  const __m256i w4 = _mm256_setr_epi16(4,0,3,1,2,2,1,3, 4,0,3,1,2,2,1,3);
+  const __m256i w2 = _mm256_setr_epi16(1,3,3,1,1,3,3,1, 1,3,3,1,1,3,3,1);
+  const auto coeff = [&](const ushort *p, const ushort *n) CYPERSTEREO_AVX2_TARGET {
+    const __m128i v = _mm_add_epi16(
+        _mm_mullo_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(p)),
+                        _mm_set1_epi16(4 - fy)),
+        _mm_mullo_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(n)),
+                        _mm_set1_epi16(fy)));
+    return _mm256_madd_epi16(_mm256_set_m128i(
+        _mm_shuffle_epi32(_mm_srli_si128(v, 2), 0), _mm_shuffle_epi32(v, 0)), w4);
+  };
+  const auto bytes = [](const uchar *p) CYPERSTEREO_AVX2_TARGET {
+    return _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p));
+  };
+  const auto chroma = [&](const uchar *p, const uchar *n) CYPERSTEREO_AVX2_TARGET {
+    const __m128i v = _mm_add_epi16(
+        _mm_mullo_epi16(_mm_cvtepu8_epi16(bytes(p - 1)), _mm_set1_epi16(3)),
+        _mm_cvtepu8_epi16(bytes(n - 1)));
+    // Sample pairs AB BC BC CD | CD DE DE EF for eight centred pixels.
+    const __m128i a = _mm_unpacklo_epi16(v, _mm_srli_si128(v, 2));
+    const __m128i b = _mm_unpacklo_epi16(_mm_srli_si128(v, 2), _mm_srli_si128(v, 4));
+    const __m256i pairs = _mm256_set_m128i(_mm_unpackhi_epi32(a,b), _mm_unpacklo_epi32(a,b));
+    return _mm256_sub_epi32(_mm256_madd_epi16(pairs, w2), num(16 * 128));
+  };
+  const auto clip = [&](__m256i v) CYPERSTEREO_AVX2_TARGET {
+    return _mm256_max_epi32(num(0), _mm256_min_epi32(num(255), _mm256_srai_epi32(v, 16)));
+  };
+  const auto pack = [](const __m256i *v) CYPERSTEREO_AVX2_TARGET {
+    const __m256i words = _mm256_permute4x64_epi64(_mm256_packus_epi32(v[0], v[1]), 0xd8);
+    return _mm_packus_epi16(_mm256_castsi256_si128(words), _mm256_extracti128_si256(words, 1));
+  };
+  int x = 4;
+  // Leave room for the right lookahead of both vertical loads.
+  for (; x + 20 < width; x += 16) {
+    __m256i blue[2], green[2], red[2];
+    for (int i = 0; i < 2; ++i) {
+      const int p = x + 8*i, q = p/4, h = p/2;
+      const __m256i ay = _mm256_mullo_epi32(
+          coeff(a0+q, a1+q), _mm256_cvtepu8_epi32(bytes(py+p)));
+      const __m256i yy = _mm256_add_epi32(_mm256_add_epi32(ay, num(32768)),
+          _mm256_slli_epi32(coeff(b0+q, b1+q), 8));
+      const __m256i dr = chroma(r0+h, r1+h), db = chroma(c0+h, c1+h);
+      __m256i b = clip(_mm256_add_epi32(yy, _mm256_mullo_epi32(num(454*16), db)));
+      __m256i g = clip(_mm256_sub_epi32(yy, _mm256_add_epi32(
+          _mm256_mullo_epi32(num(183*16), dr), _mm256_mullo_epi32(num(88*16), db))));
+      __m256i r = clip(_mm256_add_epi32(yy, _mm256_mullo_epi32(num(359*16), dr)));
+      if (tone) {
+        const __m256i y = _mm256_srli_epi32(_mm256_add_epi32(
+            _mm256_add_epi32(_mm256_mullo_epi32(b, num(29)), _mm256_mullo_epi32(g, num(150))),
+            _mm256_add_epi32(_mm256_mullo_epi32(r, num(77)), num(128))), 8);
+        const __m256i peak = _mm256_max_epi32(b, _mm256_max_epi32(g, r));
+        const __m256i gain = _mm256_min_epi32(
+            _mm256_i32gather_epi32(tone->gain_q12_i32.data(), y, 4),
+            _mm256_i32gather_epi32(tone->clip_q12_i32.data(), peak, 4));
+        const auto apply = [&](__m256i c) CYPERSTEREO_AVX2_TARGET {
+          return _mm256_srli_epi32(_mm256_add_epi32(_mm256_mullo_epi32(c, gain), num(2048)), 12);
+        };
+        b = apply(b); g = apply(g); r = apply(r);
+      }
+      blue[i] = b; green[i] = g; red[i] = r;
+    }
+    FastOutputStoreBgr16Avx2(dst + 3*x, pack(blue), pack(green), pack(red));
+  }
+  return x;
+}
+#endif
+
+// AR0234 FastBalanced output. The guided coefficients were sampled at
+// (4i,4j), whereas each chroma sample is centred on a 2x2 pixel footprint.
+// Interpolate on those distinct grids before clipping and per-pixel tone.
+// Read the full planes even when UYVY requests only a strip of output rows.
+inline void Ar0234DisplayRows(
+    const cv::Mat &y8, const cv::Mat &a, const cv::Mat &b,
+    const cv::Mat &cr, const cv::Mat &cb, cv::Mat &bgr, int first,
+    const FastBalancedToneLuts *tone) {
+  CV_Assert(a.size() == b.size() && cr.size() == cb.size() &&
+            a.cols * 4 == y8.cols && a.rows * 4 == y8.rows &&
+            cr.cols * 2 == y8.cols && cr.rows * 2 == y8.rows &&
+            bgr.type() == CV_8UC3 && bgr.cols == y8.cols &&
+            first >= 0 && first + bgr.rows <= y8.rows);
+  FastParallelForRows(bgr.rows, "output", [&](int row) {
+    const int y = first + row;
+    const int q = y / 4, q1 = (std::min)(q + 1, a.rows - 1), fy = y & 3;
+    const int h = y / 2;
+    const int h1 = (std::max)(0, (std::min)(h + ((y & 1) ? 1 : -1), cr.rows - 1));
+    const ushort *a0 = a.ptr<ushort>(q), *a1 = a.ptr<ushort>(q1);
+    const ushort *b0 = b.ptr<ushort>(q), *b1 = b.ptr<ushort>(q1);
+    const uchar *r0 = cr.ptr<uchar>(h), *r1 = cr.ptr<uchar>(h1);
+    const uchar *c0 = cb.ptr<uchar>(h), *c1 = cb.ptr<uchar>(h1);
+    const uchar *py = y8.ptr<uchar>(y);
+    uchar *out = bgr.ptr<uchar>(row);
+    const auto vertical = [fy](const ushort *p, const ushort *n, int i) {
+      return (4 - fy) * p[i] + fy * n[i];
+    };
+    // Keep luma and chroma in Q16 through the BT.601 matrix. A single
+    // rounding avoids re-quantizing shallow gradients to whole DN twice.
+    const auto pixel = [&](int x) {
+      const int i = x / 4, j = (std::min)(i + 1, a.cols - 1), fx = x & 3;
+      const auto coeff = [&](const ushort *p, const ushort *n) {
+        return (4 - fx) * vertical(p, n, i) + fx * vertical(p, n, j);
+      };
+      const int k = x / 2;
+      const int l = (std::max)(0, (std::min)(k + ((x & 1) ? 1 : -1), cr.cols - 1));
+      const auto chroma = [&](const uchar *p, const uchar *n) {
+        return 3 * (3 * p[k] + n[k]) + 3 * p[l] + n[l] - 16 * 128;
+      };
+      const int yy = py[x] * coeff(a0, a1) + (coeff(b0, b1) << 8) + 32768;
+      const int dr = chroma(r0, r1), db = chroma(c0, c1);
+      uchar *dst = out + 3 * x;
+      dst[0] = cv::saturate_cast<uchar>((yy + 454 * 16 * db) >> 16);
+      dst[1] = cv::saturate_cast<uchar>((yy - 183 * 16 * dr - 88 * 16 * db) >> 16);
+      dst[2] = cv::saturate_cast<uchar>((yy + 359 * 16 * dr) >> 16);
+      if (tone) ApplyFastBalancedTonePixel(dst[0], dst[1], dst[2], *tone);
+    };
+    int x = 0;
+#if CV_SIMD128
+    // One guard sample either side of the 8 chroma pairs. Start on
+    // a quarter-grid boundary and handle the two borders explicitly.
+    for (; x < 4; ++x) pixel(x);
+#if defined(CYPERSTEREO_HAVE_AVX2_OUTPUT)
+    if (CpuHasAvx2Output())
+      x = Ar0234InteriorAvx2(py, a0, a1, b0, b1, r0, r1, c0, c1, fy, y8.cols, out, tone);
+#endif
+    using V = cv::v_int32x4;
+    using S = cv::v_int16x8;
+    const auto splat = [](int v) { return cv::v_setall_s32(v); };
+    const V fx(0, 1, 2, 3);
+    const auto chroma16 = [](const uchar *p, const uchar *n, V *values) {
+      const auto sample = [&](int offset) {
+        return cv::v_reinterpret_as_s16(cv::v_load_expand(p + offset)) *
+            cv::v_setall_s16(3) + cv::v_reinterpret_as_s16(cv::v_load_expand(n + offset));
+      };
+      const S mid = sample(0) * cv::v_setall_s16(3) - cv::v_setall_s16(16 * 128);
+      S lo, hi;
+      cv::v_zip(mid + sample(-1), mid + sample(1), lo, hi);
+      cv::v_expand(lo, values[0], values[1]);
+      cv::v_expand(hi, values[2], values[3]);
+    };
+    for (; x + 16 < y8.cols; x += 16) {
+      V dr[4], db[4], blue[4], green[4], red[4];
+      chroma16(r0 + x/2, r1 + x/2, dr);
+      chroma16(c0 + x/2, c1 + x/2, db);
+      int va = vertical(a0, a1, x/4), vb = vertical(b0, b1, x/4);
+      for (int k = 0; k < 4; ++k) {
+        const int na = vertical(a0, a1, x/4 + k + 1);
+        const int nb = vertical(b0, b1, x/4 + k + 1);
+        const V aa = splat(4 * va) + fx * splat(na - va);
+        const V bb = splat(4 * vb) + fx * splat(nb - vb);
+        const V yy = cv::v_reinterpret_as_s32(cv::v_load_expand_q(py + x + 4*k)) *
+                       aa + (bb << 8) + splat(32768);
+        blue[k] = (yy + splat(454 * 16) * db[k]) >> 16;
+        green[k] = (yy - splat(183 * 16) * dr[k] - splat(88 * 16) * db[k]) >> 16;
+        red[k] = (yy + splat(359 * 16) * dr[k]) >> 16;
+        va = na;
+        vb = nb;
+      }
+      const auto pack = [](const V *p) {
+        return cv::v_pack_u(cv::v_pack(p[0], p[1]), cv::v_pack(p[2], p[3]));
+      };
+      auto bv = pack(blue), gv = pack(green), rv = pack(red);
+      if (tone) ApplyFastBalancedTone16(bv, gv, rv, *tone);
+      cv::v_store_interleave(out + 3*x, bv, gv, rv);
+    }
+#endif
+    for (; x < y8.cols; ++x) pixel(x);
+  });
+}
+#endif
+
 // Render through the exact BGR backend, then encode full-range BT.601 with
 // post-tone horizontal chroma averaging. 64-row tiles preserve the 2x2 and
 // 4x4 kernel phase and avoid allocating a full-frame BGR/YCrCb intermediate.
 inline void FusedOutputDisplayUyvy422(
     const cv::Mat &y8, const cv::Mat &a_q16, const cv::Mat &b_q16,
     const cv::Mat &cr_h, const cv::Mat &cb_h, cv::Mat &uyvy,
-    const FastBalancedToneLuts *tone_luts) {
+    const FastBalancedToneLuts *tone_luts, bool interpolate = false) {
   CV_Assert(y8.type() == CV_8UC1 && a_q16.type() == CV_16UC1 &&
             b_q16.type() == CV_16UC1 && cr_h.type() == CV_8UC1 &&
             cb_h.type() == CV_8UC1 && y8.cols >= 2 && !(y8.cols & 1));
@@ -10617,9 +10944,18 @@ inline void FusedOutputDisplayUyvy422(
     const int q1 = std::min((end + 3) >> 2, a_q16.rows);
     const int h0 = std::min(y >> 1, cr_h.rows - 1);
     const int h1 = std::min((end + 1) >> 1, cr_h.rows);
-    FusedOutputDisplayBgr(y8.rowRange(y, end), a_q16.rowRange(q0, q1),
-        b_q16.rowRange(q0, q1), cr_h.rowRange(h0, h1), cb_h.rowRange(h0, h1),
-        bgr, tone_luts);
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+    if (interpolate) {
+      Ar0234DisplayRows(y8, a_q16, b_q16, cr_h, cb_h, bgr, y, tone_luts);
+    } else
+#else
+    (void)interpolate;
+#endif
+    {
+      FusedOutputDisplayBgr(y8.rowRange(y, end), a_q16.rowRange(q0, q1),
+          b_q16.rowRange(q0, q1), cr_h.rowRange(h0, h1), cb_h.rowRange(h0, h1),
+          bgr, tone_luts);
+    }
     cv::cvtColor(bgr, ycc, cv::COLOR_BGR2YCrCb);
     for (int row = 0; row < end - y; ++row) {
       const uchar *src = ycc.ptr<uchar>(row);
@@ -12676,6 +13012,16 @@ inline void SuppressFalseColorImpl(const cv::Mat *raw_wb, cv::Mat &color,
     if (!luma_fused) AbsDiffPool4(y8, y_bl, hf_q8, colsum);
     cv::GaussianBlur(hf_q8, tex_q, cv::Size(3, 3), 0);
   }
+  const bool ar0234_precise = linear_input && UseAr0234Luma(full);
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+  // All paths (including streamed NEON) have finished measuring the
+  // unmodified image. Reuse the now-dead blur plane for the output so
+  // neither the RAW input nor the chroma/texture decisions are changed.
+  if (ar0234_precise) {
+    ar0234_luma::Process(y8, y_bl, ar0234_luma::Settings(sensor_gain, nr_exposure));
+    std::swap(y8, y_bl);
+  }
+#endif
   const auto detail_t2c = detail_now();
   residual_keep_q8.create(quarter, CV_8U);
   chroma_blend_q8.create(quarter, CV_8U);
@@ -12843,7 +13189,7 @@ inline void SuppressFalseColorImpl(const cv::Mat *raw_wb, cv::Mat &color,
   // renders BGR rows directly, so it needs the exact 2x grid, the YCC row
   // kernel covering the whole width, and no alternative output target.
   const bool streamed_tail =
-      FastNeonStreamedTailEnabled() && FastNeonTailRowsEnabled() &&
+      !ar0234_precise && FastNeonStreamedTailEnabled() && FastNeonTailRowsEnabled() &&
       !FastSkipChromaMedian() && !output_uyvy && nv12 == nullptr &&
       tone_luts != nullptr && tone_luts->y_tone_segments_ok &&
       UseNeonOutput() && FastToneYccEnabled() && FastNeonYccRowEnabled() &&
@@ -12868,7 +13214,7 @@ inline void SuppressFalseColorImpl(const cv::Mat *raw_wb, cv::Mat &color,
   // dominant term on real colour and edges in the blend below.
   const int base_q7 = (std::min)(kSatQ128, 255);
 #if defined(CYPERSTEREO_HAVE_AVX2_OUTPUT)
-  const bool fused_chroma_tail = CpuHasAvx2Output() &&
+  const bool fused_chroma_tail = !ar0234_precise && CpuHasAvx2Output() &&
                                  FastFusedChromaTailEnabled() &&
                                  half.width >= 34;
 #else
@@ -12914,7 +13260,40 @@ inline void SuppressFalseColorImpl(const cv::Mat *raw_wb, cv::Mat &color,
   cv::Mat *const reconstruct_planes[2] = {&cr_h, &cb_h};
   const cv::Mat *const reconstruct_bases[2] = {&base_cr_q, &base_cb_q};
   const cv::Mat *const reconstruct_keep = &residual_keep_q8;
-  FastParallelForRows(fused_chroma_tail || streamed_tail ? 0 : half.height / 2,
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+  // The chroma base is an area average. Restore its cell-centred phase
+  // before the median pass, otherwise a 4-pixel staircase remains even
+  // with smooth final 4:2:0 reconstruction. Reuse the median scratch.
+  if (ar0234_precise) {
+    cv::resize(residual_keep_q8, ch_h[0], half, 0, 0, cv::INTER_LINEAR);
+    cv::resize(base_cr_q, cr_med_h, half, 0, 0, cv::INTER_LINEAR);
+    cv::resize(base_cb_q, cb_med_h, half, 0, 0, cv::INTER_LINEAR);
+    const cv::Mat *const bases[2] = {&cr_med_h, &cb_med_h};
+    const cv::Mat *const keep = &ch_h[0];
+    FastParallelForRows(half.height, "reconstruct", [&](int y) {
+      const uchar *k = keep->ptr<uchar>(y);
+      for (int c = 0; c < 2; ++c) {
+        uchar *v = reconstruct_planes[c]->ptr<uchar>(y);
+        const uchar *base = bases[c]->ptr<uchar>(y);
+        int x = 0;
+#if CV_SIMD128
+        for (; x + 8 <= half.width; x += 8) {
+          const auto value = reconstruct8(cv::v_load_expand(v + x),
+                                          cv::v_load_expand(base + x),
+                                          cv::v_load_expand(k + x));
+          cv::v_pack_u_store(v + x, value);
+        }
+#endif
+        for (; x < half.width; ++x) {
+          const int delta = (base[x] - 128) * base_q7 + (v[x] - base[x]) * k[x];
+          const int rounded = delta >= 0 ? (delta + 64) >> 7 : -((-delta + 64) >> 7);
+          v[x] = cv::saturate_cast<uchar>(128 + rounded);
+        }
+      }
+    });
+  }
+#endif
+  FastParallelForRows(fused_chroma_tail || streamed_tail || ar0234_precise ? 0 : half.height / 2,
                       "reconstruct",
                       [&](int pair_row) {
     const int y = pair_row << 1;
@@ -13615,10 +13994,25 @@ inline void SuppressFalseColorImpl(const cv::Mat *raw_wb, cv::Mat &color,
   }
 #endif
   if (output_uyvy) {
-    FusedOutputDisplayUyvy422(y8, a_q16, b_q16, cr_h, cb_h, color, tone_luts);
+    FusedOutputDisplayUyvy422(y8, a_q16, b_q16, cr_h, cb_h, color, tone_luts,
+                             ar0234_precise);
     report_detail();
     return;
   }
+#if CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+  if (ar0234_precise) {
+    color.create(full, CV_8UC3);
+    Ar0234DisplayRows(y8, a_q16, b_q16, cr_h, cb_h, color, 0, tone_luts);
+#if defined(CYPERSTEREO_HAVE_NEON)
+    if (nv12) {
+      for (int y = 0; y + 1 < full.height; y += 2)
+        PackBgrRowsToNv12(color.ptr<uchar>(y), color.ptr<uchar>(y + 1), full.width, y, *nv12);
+    }
+#endif
+    report_detail();
+    return;
+  }
+#endif
   FusedOutputDisplayBgr(y8, a_q16, b_q16, cr_h, cb_h, color, tone_luts, nv12);
   report_detail();
 }
@@ -14985,6 +15379,11 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             marker_ok = true;
           }
 
+          // Reject the entire set before publishing any image or IMU.
+          // bit 0 = incomplete/misaligned lanes, bit 1 = parameter write
+          // failure. Reserved bits are fail-closed as well.
+          const bool sc133 = IsSc133FamilyHardware(ver0);
+          if (sc133 && !ValidSc133Frame(meta_u)) marker_ok = false;
           {
             static int dbg = 0;
             if (dbg < 5) {
@@ -15040,6 +15439,12 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             }
             if (frame_info.meta_bad_logged_in_window < 3) {
               ++frame_info.meta_bad_logged_in_window;
+              if (sc133) {
+                std::cout << "[api] SC133HGS rejected frame, marker=" << meta_u(kSc133MarkerCol)
+                          << " line_ns=" << meta_u(kSc133LineNsCol)
+                          << " faults=" << meta_u(kSc133FaultCol)
+                          << " diag=" << meta_u(kSc133DiagnosticCol) << std::endl;
+              }
               std::cout << "[api] BAD FRAME skipped (metadata marker mismatch):"
                         << " ver0=" << ver0 << " ver1=" << ver1
                         << " (expect " << prof.hardware_version << "/"
@@ -15094,6 +15499,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             frame_info.reported_frame_rate = fs.frame_rate;
           }
           const double exposure_line_time_sec =
+              sc133 ? meta_u(kSc133LineNsCol) * 1e-9 :
               SmartSensLineTimeSec(smartsens_layout, ver0, fs.frame_rate);
           // Legacy slots are contiguous from column 5 (7 SmartSens, 13 for
           // SmartSens software 05/08, 4 MT9V034); extension slots follow at
@@ -15160,9 +15566,9 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               fs.exposure_time[p] = lines * exposure_line_time_sec;
               const int traw =
                   meta_u(smartsens_layout.temperature_base_col + sensor);
-              fs.camera_temperature[p] =
+              fs.camera_temperature[p] = sc133 ? 0.0 :
                   ((traw >> 8) * 8 + (traw & 0x7)) / 4.0 - 273.15;
-              fs.camera_temperature_valid[p] = ae_marker_ok && traw != 0 && traw != 0xFFFF;
+              fs.camera_temperature_valid[p] = !sc133 && ae_marker_ok && traw != 0 && traw != 0xFFFF;
               fs.camera_gain[p] =
                   meta_u(smartsens_layout.gain_base_col + sensor) / 64.0;
               // Estimated capture midpoint from the target exposure.
@@ -15278,7 +15684,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           // pixels in these columns under the same column-0 value.
           const bool v16_six_image =
               IsV16BoardHardware(ver0) && IsSixImageSerial(fs.serial_num);
-          if (v16_six_image && ver0 == kSc136V16HardwareVersion &&
+          if (v16_six_image && (ver0 == kSc136V16HardwareVersion || sc133) &&
               smartsens_layout.has_ae_telemetry &&
               lo_plane->cols >= kSixCamC56EndCol &&
               (meta_u(kSixCamC56MarkerCol) >> 8) == kSixCamC56MarkerHigh) {
@@ -15291,7 +15697,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               fs.c56_exposure_lines[c] = static_cast<uint16_t>(lines);
               fs.c56_exposure_time[c] = lines * exposure_line_time_sec;
               const int traw = meta_u(kSixCamC56TemperatureCol + c);
-              fs.c56_camera_temperature[c] =
+              fs.c56_camera_temperature[c] = sc133 ? 0.0 :
                   ((traw >> 8) * 8 + (traw & 0x7)) / 4.0 - 273.15;
               fs.c56_camera_gain[c] = meta_u(kSixCamC56GainCol + c) / 64.0;
             }
@@ -15391,6 +15797,9 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           if (frame_info.last_image_timestamp > 0.0) {
             const double image_gap =
                 fs.image_timestamp - frame_info.last_image_timestamp;
+            if (async_imu && IsSmartSensProfile(prof) &&
+                image_gap > kImuTsToImageWindowSec)
+              frame_info.async_imu_rejoining = true;
             const double image_gap_threshold =
                 gap_frame_rate != 0
                     ? ImageGapThresholdForFps(gap_frame_rate)
@@ -15606,9 +16015,17 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             async_imu->EndFrame(fs.image_timestamp);
             if (!parse_row_imu) {
               AsyncImuSample s[kImuMaxSamplesPerFrame];
-              valid_samples = async_imu->Take(frame_info.last_imu_timestamp,
-                                              fs.image_timestamp, s,
+              // After a trigger pause the XU queue may span many seconds.
+              // Limit only image-associated samples. If XU is late, advance
+              // this cutoff with each new frame until a fresh sample arrives.
+              double after = frame_info.last_imu_timestamp;
+              if (frame_info.async_imu_rejoining && IsSmartSensProfile(prof)) {
+                const int fps = fs.frame_rate > 0 ? fs.frame_rate : 30;
+                after = (std::max)(after, fs.image_timestamp - 1.0 / fps);
+              }
+              valid_samples = async_imu->Take(after, fs.image_timestamp, s,
                                               kImuMaxSamplesPerFrame);
+              if (valid_samples > 0) frame_info.async_imu_rejoining = false;
               for (int k = 0; k < valid_samples; ++k) {
                 fs.imu.imu_timestamp[k] = s[k].timestamp;
                 fs.imu.acc_x[k] = s[k].acc[0];
@@ -15790,7 +16207,7 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
           // with the 1004 readback layout sends 0xB1C1 in column 81, which
           // never matches the 0x47xx GNSS status below.
           const bool gnss_v7 = IsSmartSensProfile(prof) &&
-              (IsSc136FamilyHardware(ver0) || IsAr0234FamilyHardware(ver0)) &&
+              (sc133 || IsSc136FamilyHardware(ver0) || IsAr0234FamilyHardware(ver0)) &&
               ver1 == kSmartSensSoftwareVersion7;
           const int gnss_status = gnss_v7 ? meta_u(81) : 0;
           if (IsSmartSensProfile(prof) &&

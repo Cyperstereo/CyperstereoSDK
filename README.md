@@ -68,6 +68,31 @@ cmake -DTARGET_BOARD=generic ..        # portable ARMv8-A + NEON, no CPU-specifi
 make
 ```
 
+## AR0234 software ISP
+
+`CYPERSTEREO_AR0234_HIGH_PRECISION_ISP` is **OFF by default** to preserve the original FastBalanced output and processing cost. To enable extra denoising and edge enhancement, build a separate configuration from the SDK root.
+
+```sh
+cmake -S samples -B samples/build/ar0234_high_precision -DCMAKE_BUILD_TYPE=Release -DCYPERSTEREO_AR0234_HIGH_PRECISION_ISP=ON
+cmake --build samples/build/ar0234_high_precision --config Release --target capture_image_imu save_image_imu
+```
+
+ROS1 and ROS2 accept the same CMake option. On Android, set `ar0234.highPrecisionIsp=ON` in `android/local.properties` and rebuild. For custom builds, define `CYPERSTEREO_AR0234_HIGH_PRECISION_ISP=1` consistently in every translation unit using SDK headers. To restore the original build, reconfigure with `OFF` and rebuild.
+
+This option applies to AR0234 FastBalanced software ISP for 1920×1080 and 1600×1200 planes and their six-camera half images. Bayer denoising retains same-color differences until a single symmetric rounding step. Channels already filtered by the FPGA skip software Bayer denoising. Gain and display exposure guide luma smoothing. Two spatial scales enhance weak contours while limiting overshoot. Processing uses only the current frame and preserves RAW data, timestamps, output size and bit depth. The quality reference and Rockchip hardware ISP have separate pipelines.
+
+The high-precision output interpolates guided filter coefficients and chroma at their respective sample positions and applies tone per pixel. This reduces 4×4 luma blocks and 2×2 color blocks in gradients. BGR and UYVY share this reconstruction, which increases processing time.
+
+Compare color PNGs at 100% with the same lighting, exposure and gain. In the high-precision build, set `CYPERSTEREO_AR0234_LUMA=0` before starting the application to bypass all these enhancements. Unset it and restart to re-enable them. Legacy tone mode and the explicit luma NR bypass also disable these enhancements. The environment variable cannot enable the feature in a default build.
+
+Run the offline regression tests from the SDK root. The suite builds both modes, measures two- and four-pixel grid artifacts on synthetic 1080p Bayer ramps, and checks packed UYVY against a byte-for-byte conversion of the BGR output.
+
+```sh
+cmake -S tests -B tests/build-ar0234 -DCMAKE_BUILD_TYPE=Release -DCYPERSTEREO_TEST_AR0234_LUMA=ON
+cmake --build tests/build-ar0234 --config Release --target ar0234_stock_test ar0234_luma_test
+ctest --test-dir tests/build-ar0234 -C Release -R "^ar0234_" --output-on-failure
+```
+
 ## Rockchip hardware ISP
 
 On RK3576 and RK3588 the samples (`capture_image_imu`, `save_image_imu`), ROS and ROS 2 use the hardware ISP by default, six-image included. Build on the board, or pass `-DTARGET_BOARD=rk3576` or `-DTARGET_BOARD=rk3588` when cross-compiling. Other boards, and x86 Linux, Windows and macOS, stay on the software ISP.

@@ -1,4 +1,7 @@
 # Use the identical SDK ISP implementation in samples, ROS1 and ROS2.
+option(CYPERSTEREO_AR0234_HIGH_PRECISION_ISP
+       "Enable high-precision Bayer NR and luma processing for AR0234 FastBalanced" OFF)
+
 function(cyperstereo_add_isp target sdk_root)
   get_filename_component(_sdk "${sdk_root}" ABSOLUTE)
   set(_isp "${_sdk}/src/ISP")
@@ -25,6 +28,11 @@ function(cyperstereo_add_isp target sdk_root)
   endif()
   target_compile_definitions(${target} PRIVATE
     ELPP_THREAD_SAFE ELPP_NO_DEFAULT_LOG_FILE)
+  # The ISP entry points are inline in cyperstereo_api.h. All callers
+  # linking Cyperlib must see the same definitions as the library.
+  if(CYPERSTEREO_AR0234_HIGH_PRECISION_ISP)
+    target_compile_definitions(${target} PUBLIC CYPERSTEREO_AR0234_HIGH_PRECISION_ISP=1)
+  endif()
   if(MSVC)
     target_compile_definitions(${target} PUBLIC _CRT_SECURE_NO_WARNINGS)
   endif()

@@ -16,6 +16,7 @@ fun setting(key: String, env: String, default: String) =
 
 val opencvDir = setting("opencv.dir", "OPENCV_ANDROID_SDK", rootProject.file("third_party/OpenCV-android-sdk").path)
 val libusbDir = setting("libusb.dir", "LIBUSB_SOURCE_DIR", rootProject.file("third_party/libusb").path)
+val ar0234HighPrecisionIsp = setting("ar0234.highPrecisionIsp", "CYPERSTEREO_AR0234_HIGH_PRECISION_ISP", "OFF")
 
 android {
     namespace = "com.cyperstereo.sdk"
@@ -32,6 +33,7 @@ android {
                     "-DANDROID_STL=c++_shared",
                     "-DOpenCV_DIR=$opencvDir/sdk/native/jni",
                     "-DLIBUSB_SOURCE_DIR=$libusbDir",
+                    "-DCYPERSTEREO_AR0234_HIGH_PRECISION_ISP=$ar0234HighPrecisionIsp",
                 )
             }
         }

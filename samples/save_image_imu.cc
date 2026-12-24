@@ -85,7 +85,7 @@ bool capture_finished = false;  // guarded by m_buf
 static volatile std::sig_atomic_t stop_requested = 0;
 extern "C" void save_stop_handler(int) { stop_requested = 1; }
 void GetData(std::queue<ImuRecord> &imu_data, std::queue<ImageRecord> &image_data, std::queue<GnssRecord> &gnss_data);
-void DataFlow(int output_count);
+void DataFlow(int output_count, bool sc133_mono);
 bool pps_error = false;  // read by main only after joining DataFlow
 void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
                 uint32_t software_version,
@@ -177,7 +177,8 @@ int main(int argc, char *argv[]) {
   for (int i = 1; i + 1 < argc; ++i)
     if (std::string(argv[i]) == "--seconds") record_seconds = std::atof(argv[i + 1]);
   const auto record_start = std::chrono::steady_clock::now();
-  std::thread data_flow{DataFlow, output_count};
+  std::thread data_flow{DataFlow, output_count,
+      cyperstereo::IsSc133Serial(serial_num) && cyperstereo::IsMonoSensorSerial(serial_num)};
   while (!stop_requested) {
     if (record_seconds > 0 &&
         std::chrono::duration<double>(std::chrono::steady_clock::now() - record_start).count() >=
@@ -345,7 +346,7 @@ void InputIMAGE(const PpsSample &time, uint32_t hardware_version,
     con.notify_one();
 }
 
-void DataFlow(int output_count) {
+void DataFlow(int output_count, bool sc133_mono) {
   // This thread does the heavy per-camera work (WB + demosaic + PNG encode),
   // so run it at real-time worker priority (configured in thread_priority.h).
   cyperstereo::ApplyThreadPriority(cyperstereo::ThreadRole::kWorker, "dataflow");
@@ -497,7 +498,7 @@ void DataFlow(int output_count) {
           std::cout << "[half-res] " << record.hardware_version << "/"
                     << record.software_version << " " << output_count << "-image "
                     << (IsAr0234FamilyHardware(static_cast<int>(record.hardware_version))
-                            ? "AR0234" : "SC136HGS")
+                            ? "AR0234" : IsSc133FamilyHardware(record.hardware_version) ? "SC133HGS" : "SC136HGS")
                     << " " << SmartSensHalfResWidth(imgs[2].cols) << "x"
                     << SmartSensHalfResHeight(imgs[2].rows);
           for (int i = 0; i < half_count; ++i)
@@ -520,7 +521,10 @@ void DataFlow(int output_count) {
                                  &left_front_color, &right_front_color};
             const int active =
                 half_res_lanes ? 2 : (four_ok ? 4 : (three_ok ? 3 : (two_ok ? 2 : 1)));
-            if (!half_res_lanes) {
+            if (sc133_mono) {
+              if (!four_ok) { image_data.pop(); continue; }
+              RenderSc133Mono(record.hardware_version, half_res_lanes, raws, colors, half_raw, half_color);
+            } else if (!half_res_lanes) {
               ApplyBayerCameraIsp(isp, raws, colors, active,
                   record.hardware_version, record.software_version,
                   record.camera_gain, record.fpga_bayer_nr, record.raw_telemetry);
@@ -561,7 +565,7 @@ void DataFlow(int output_count) {
             std::thread t2;
             if (two_ok) {
               t2 = std::thread([&] {
-                cv::imwrite("./cam2/" + image_name, right_color);
+                cv::imwrite("./cam2/" + image_name, VisibleCameraImage(right_color, record.hardware_version));
               });
             }
             std::thread th[4];
@@ -575,17 +579,17 @@ void DataFlow(int output_count) {
               // Full-resolution quad: lanes 2/3 are C3/C4 and already ISP'd
               // into left_front_color / right_front_color.
               th[0] = std::thread([&] {
-                cv::imwrite("./cam3/" + image_name, left_front_color);
+                cv::imwrite("./cam3/" + image_name, VisibleCameraImage(left_front_color, record.hardware_version));
               });
               th[1] = std::thread([&] {
-                cv::imwrite("./cam4/" + image_name, right_front_color);
+                cv::imwrite("./cam4/" + image_name, VisibleCameraImage(right_front_color, record.hardware_version));
               });
             } else if (three_ok) {
               th[0] = std::thread([&] {
-                cv::imwrite("./cam3/" + image_name, left_front_color);
+                cv::imwrite("./cam3/" + image_name, VisibleCameraImage(left_front_color, record.hardware_version));
               });
             }
-            saved = cv::imwrite("./cam1/" + image_name, left_color);
+            saved = cv::imwrite("./cam1/" + image_name, VisibleCameraImage(left_color, record.hardware_version));
             if (t2.joinable()) t2.join();
             for (auto &t : th)
               if (t.joinable()) t.join();

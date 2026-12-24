@@ -20,7 +20,15 @@ namespace cyperstereo {
 // lane layout. The FX3 transport may still carry unused lanes for S1;
 // consumers must skip those planes. Return 0 for another family/SKU so the
 // caller can use UVC-size or legacy fallback.
+// H0/H6 use the SC133HGS four-lane 2560x960 transport. Character 2
+// optionally marks a monochrome module, just as it does for S and A.
+inline bool IsSc133Serial(const std::string &sn) {
+  return sn.size() >= 2 && (sn[0] == 'H' || sn[0] == 'h') &&
+         (sn[1] == '0' || sn[1] == '6');
+}
+
 inline int SmartSensCameraCountFromSerial(const std::string &serial_number) {
+  if (IsSc133Serial(serial_number)) return serial_number[1] == '6' ? 6 : 4;
   if (serial_number.size() < 2 ||
       (serial_number[0] != 'S' && serial_number[0] != 's'))
     return 0;
@@ -107,10 +115,31 @@ static constexpr int kAr0234HardwareVersion = 3;
 static constexpr int kAr0234SoftwareVersion7 = 7;
 static constexpr int kSc136V16HardwareVersion = 4;
 static constexpr int kAr0234V16HardwareVersion = 5;
+static constexpr int kSc133HardwareVersion = 6;
+static constexpr int kSc133V16HardwareVersion = 7;
+static constexpr int kSc133FrameHeight = 960;
+static constexpr int kSc133MarkerCol = 106;
+static constexpr int kSc133Marker = 0x5313;
+static constexpr int kSc133LineNsCol = 107;
+static constexpr int kSc133FaultCol = 108;
+static constexpr int kSc133DiagnosticCol = 109;
+
+inline bool IsSc133FamilyHardware(int hardware_version) {
+  return hardware_version == kSc133HardwareVersion ||
+         hardware_version == kSc133V16HardwareVersion;
+}
+
+// The exposure timing comes from the actual register table, not SC136.
+template <typename Word>
+inline bool ValidSc133Frame(Word word) {
+  return word(kSc133MarkerCol) == kSc133Marker &&
+         word(kSc133LineNsCol) > 0 && word(kSc133FaultCol) == 0;
+}
 
 inline bool IsV16BoardHardware(int hardware_version) {
   return hardware_version == kSc136V16HardwareVersion ||
-         hardware_version == kAr0234V16HardwareVersion;
+         hardware_version == kAr0234V16HardwareVersion ||
+         hardware_version == kSc133V16HardwareVersion;
 }
 
 // Six-image units keep lanes 0/1 (C1/C2 full) and metadata columns 0..131 of
@@ -147,13 +176,14 @@ inline int SensorFamilyHardwareVersion(int hardware_version) {
     return kSmartSensHardwareVersion;
   if (hardware_version == kAr0234V16HardwareVersion)
     return kAr0234HardwareVersion;
+  if (hardware_version == kSc133V16HardwareVersion) return kSc133HardwareVersion;
   return hardware_version;
 }
 
 inline bool IsSmartSensFamilyHardware(int hardware_version) {
   const int family = SensorFamilyHardwareVersion(hardware_version);
   return family == kSmartSensHardwareVersion ||
-         family == kAr0234HardwareVersion;
+         family == kAr0234HardwareVersion || family == kSc133HardwareVersion;
 }
 
 inline bool IsAr0234FamilyHardware(int hardware_version) {
@@ -179,6 +209,10 @@ inline const char *CameraModeName(int hardware_version, bool six_image,
         return six_image ? "AR0234(six/03 1600x1200)"
                          : "AR0234(quad/03 1600x1200)";
       return six_image ? "AR0234(six/03)" : "AR0234(quad/03)";
+    case kSc133HardwareVersion:
+      return six_image ? "SC133HGS(six/06)" : "SC133HGS(quad/06)";
+    case kSc133V16HardwareVersion:
+      return six_image ? "SC133HGS(V1.6 six/07)" : "SC133HGS(V1.6 quad/07)";
     case kSc136V16HardwareVersion:
       return six_image ? "SC136HGS(V1.6 six/04)" : "SC136HGS(V1.6 quad/04)";
     case kAr0234V16HardwareVersion:
@@ -273,7 +307,7 @@ inline bool IsSupportedFrameRate(int fps) {
 
 // Firmware whose metadata row may carry the column-160/161 markers.
 inline bool HasFrameRateMarkerLayout(int hardware_version, int software_version) {
-  return (IsSc136FamilyHardware(hardware_version) &&
+  return ((IsSc136FamilyHardware(hardware_version) || IsSc133FamilyHardware(hardware_version)) &&
           software_version == kSmartSensSoftwareVersion7) ||
          (IsAr0234FamilyHardware(hardware_version) &&
           software_version == kAr0234SoftwareVersion7);
@@ -476,7 +510,7 @@ struct SmartSensMetadataLayout {
 
 inline bool IsSupportedSmartSensFirmware(int hardware_version,
                                          int software_version) {
-  if (IsV16BoardHardware(hardware_version))
+  if (IsV16BoardHardware(hardware_version) || hardware_version == kSc133HardwareVersion)
     return software_version == kSmartSensSoftwareVersion7;
   if (hardware_version == kAr0234HardwareVersion)
     return software_version == kAr0234SoftwareVersion7;
@@ -494,6 +528,12 @@ inline SmartSensMetadataLayout GetSmartSensMetadataLayout(
   // V1.6 (04/05) has the default-board metadata layout of its sensor.
   if (IsV16BoardHardware(hardware_version))
     hardware_version = SensorFamilyHardwareVersion(hardware_version);
+  if (hardware_version == kSc133HardwareVersion && software_version == 7) {
+    // Temperature is unsupported. The row time is in metadata column 107.
+    return SmartSensMetadataLayout{
+        kSmartSensLegacyImuSamplesPerFrame, 68, 69, 73, 77,
+        kSc133DiagnosticCol + 1, kImageGapThresholdSec, 0.0, true, false};
+  }
   if (hardware_version == kAr0234HardwareVersion &&
       software_version == kAr0234SoftwareVersion7) {
     return SmartSensMetadataLayout{
