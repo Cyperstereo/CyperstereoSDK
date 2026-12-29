@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "../smartsens_metadata.h"
+#include "../sc136_frame_integrity.h"
 
 namespace cyperstereo {
 namespace uvc {
@@ -125,8 +126,8 @@ class FrameIntegrityGuard {
       // A caller starting a genuinely new device clock must explicitly Reset.
     }
 
-    CheckPayloadOrder(data, bytes, &result);
-    if (result.checked >= 16 && result.flagged * 4 >= result.checked) {
+    const bool torn = CheckPayloadOrder(data, bytes, &result);
+    if (torn) {
       result.reason = "payload-order";
       return result;
     }
@@ -140,8 +141,14 @@ class FrameIntegrityGuard {
   }
 
  private:
-  void CheckPayloadOrder(const std::uint8_t* frame, std::size_t bytes,
+  bool CheckPayloadOrder(const std::uint8_t* frame, std::size_t bytes,
                          Result* result) const {
+    const auto sc136 = sc136_integrity::CheckPacked(frame, bytes, row_bytes_);
+    if (sc136.checked) {
+      result->checked = sc136.checked;
+      result->flagged = sc136.flagged;
+      return sc136.torn;
+    }
     // Match linux/uvc-v4l2.cc frame_has_payload_order_slip: compare pixels
     // two Bayer rows apart across FX3 payload boundaries and inside payloads.
     // The 28,672-byte USB payload includes a 16-byte UVC header; packed image
@@ -150,11 +157,11 @@ class FrameIntegrityGuard {
     const std::size_t step = 4;
     if (row_bytes_ == 0 || row_bytes_ >= payload / 2 ||
         bytes < 3 * payload)
-      return;
+      return false;
     const std::size_t distance = 2 * row_bytes_;
     std::size_t window = (std::min)(distance, payload - distance);
     window -= window % step;
-    if (window < 16 * step) return;
+    if (window < 16 * step) return false;
     const std::uint32_t samples = static_cast<std::uint32_t>(window / step);
     // Subtraction in the limit avoids size_t overflow on an invalid huge size.
     const std::size_t end = bytes - distance - window;
@@ -172,6 +179,7 @@ class FrameIntegrityGuard {
       if (2 * seam > 4 * inner + 3 * samples) ++result->flagged;
       ++result->checked;
     }
+    return result->checked >= 16 && result->flagged * 4 >= result->checked;
   }
 
   std::size_t row_bytes_ = 0;

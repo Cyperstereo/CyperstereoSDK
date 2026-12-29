@@ -9,6 +9,9 @@ enable_testing()
 add_executable(macos_frame_integrity_test macos_frame_integrity_test.cc)
 add_test(NAME macos_frame_integrity COMMAND macos_frame_integrity_test)
 
+add_executable(sc136_integrity_test sc136_integrity_test.cc)
+add_test(NAME sc136_integrity COMMAND sc136_integrity_test)
+
 add_executable(pps_sensor_time_test pps_sensor_time_test.cc)
 add_test(NAME pps_sensor_time COMMAND pps_sensor_time_test)
 

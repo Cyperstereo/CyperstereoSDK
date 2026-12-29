@@ -16,6 +16,7 @@
 
 #include "../uvc.h"
 #include "../thread_priority.h"
+#include "../sc136_frame_integrity.h"
 #include "stream_watchdog.h"
 
 #include <dirent.h>
@@ -125,16 +126,22 @@ static void sleep_for_milliseconds(unsigned int milliseconds) {
 // the swapped frames still have exactly the right length, a correct metadata
 // row and no V4L2 error flag -- every other check here passes them.
 //
-// A swapped payload breaks image continuity exactly at payload boundaries.
+// For SC136 use both sides of each cut and its actual split column.
+// Keep the older payload check below for other formats and overrides.
 // Pixels 2 rows apart (same Bayer phase, same lane) are compared across each
 // boundary and, as a reference, entirely inside the payload that follows it.
 // The window is capped so the reference pairs never leave that payload, which
 // keeps wide layouts (4 x AR0234: 7680-byte rows, 2 rows > half a payload)
-// covered.  Natural content cannot be discontinuous at most of the fixed
-// boundaries; measured on a captured torn frame: 74/91 vs 0/91 once restored.
+// covered.
 static bool frame_has_payload_order_slip(const uint8_t *frame, size_t len,
                                          size_t row_bytes, size_t payload_bytes,
                                          int *flagged_out, int *checked_out) {
+  const auto sc136 = sc136_integrity::CheckPacked(frame, len, row_bytes, payload_bytes);
+  if (sc136.checked) {
+    if (flagged_out) *flagged_out = sc136.flagged;
+    if (checked_out) *checked_out = sc136.checked;
+    return sc136.torn;
+  }
   const size_t step = 4;  // keeps one camera lane on 16- and 32-bit packing
   const size_t dist = 2 * row_bytes;
   int flagged = 0;
