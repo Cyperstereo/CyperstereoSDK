@@ -29,6 +29,7 @@
 #include "uvc.h"
 #include "bayer_format.h"
 #include "smartsens_metadata.h"
+#include "sc136_frame_integrity.h"
 #include "tic_toc.h"
 #include "thread_priority.h"
 
@@ -379,19 +380,42 @@ static inline void DeinterleaveTwoPlanes(
   }
 }
 
-// After an FX3 self-resync the next frame can arrive full-length with an
-// intact metadata row while alternate DMA buffers of its upper rows hold
-// foreign data. The byte lanes are interleaved, so those rows are vertical
-// discontinuities in all planes at once, though a flat dark region can hide
-// the seam in one of them. A natural horizontal edge rarely lines up across
-// three of four differently aimed sensors, but it does across a stereo pair
-// (e.g. lines of text on a screen), so two planes need every plane and
-// stricter thresholds. Rows r and r-2 share the Bayer colour, as do columns
-// 8 apart.
+// Environment policy for the SC136 pixel heuristic only. Bad metadata
+// and V4L2 error/length checks are independent and always stay enabled.
+enum class TornImageMode { Drop, Warn, Off };
+inline TornImageMode GetTornImageMode() {
+  static const TornImageMode mode = [] {
+    const char *s = std::getenv("CYPERSTEREO_TORN_IMAGE");
+    if (s && std::strcmp(s, "warn") == 0) return TornImageMode::Warn;
+    if (s && std::strcmp(s, "off") == 0) return TornImageMode::Off;
+    return TornImageMode::Drop;
+  }();
+  return mode;
+}
+
+// For SC136HGS the diagnostic counts suspicious FX3 payload boundaries.
+// Keep the legacy row heuristic on other camera geometries (e.g. MT9V034).
 inline bool DetectTornImage(const cv::Mat *const *planes, int n, int rows,
                             int *seam_rows) {
+  if (!seam_rows) return false;
   *seam_rows = 0;
-  if (n <= 0 || rows < 8 || planes[0]->cols <= 0) return false;
+  if (!planes || n <= 0 || n > 4 || rows < 8) return false;
+  for (int i = 0; i < n; ++i) {
+    if (!planes[i] || planes[i]->empty() || planes[i]->type() != CV_8UC1 ||
+        planes[i]->cols != planes[0]->cols || planes[i]->rows < rows)
+      return false;
+  }
+  if ((n == 2 || n == 4) && planes[0]->cols == sc136_integrity::kWidth &&
+      (rows == sc136_integrity::kVisibleRows ||
+       rows == sc136_integrity::kVisibleRows + 1)) {
+    if (GetTornImageMode() == TornImageMode::Off) return false;
+    sc136_integrity::Plane views[4];
+    for (int i = 0; i < n; ++i)
+      views[i] = {planes[i]->data, planes[i]->step[0]};
+    const auto result = sc136_integrity::CheckPlanes(views, n);
+    *seam_rows = result.flagged;
+    return result.torn;
+  }
   const bool quad = n >= 4;
   const int ratio = quad ? 3 : 4;
   const int floor_level = quad ? 4 : 8;
@@ -12423,8 +12447,12 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
             }
             int seam_rows = 0;
             if (DetectTornImage(planes, n_planes, prof.meta_row, &seam_rows)) {
-              fs.image_valid = false;
-              ++frame_info.torn_image_count;
+              const bool warn = IsSmartSensProfile(prof) &&
+                  GetTornImageMode() == TornImageMode::Warn;
+              if (!warn) {
+                fs.image_valid = false;
+                ++frame_info.torn_image_count;
+              }
               const auto now = std::chrono::steady_clock::now();
               if (frame_info.torn_image_window_start.time_since_epoch()
                           .count() == 0 ||
@@ -12434,7 +12462,8 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
                   std::cout << "[api] torn-image burst: "
                             << frame_info.torn_image_suppressed
                             << " further torn images suppressed from logging"
-                            << "  (total=" << frame_info.torn_image_count
+                            << (warn ? "  (dropped=" : "  (total=")
+                            << frame_info.torn_image_count
                             << ")" << std::endl;
                 }
                 frame_info.torn_image_window_start = now;
@@ -12443,10 +12472,14 @@ inline void SetStreamData(FrameInfo& frame_info, const void *data,
               }
               if (frame_info.torn_image_logged_in_window < 3) {
                 ++frame_info.torn_image_logged_in_window;
-                std::cout << "[api] TORN IMAGE (" << seam_rows
-                          << " seam rows across planes, metadata intact): "
-                             "image_valid=false, IMU/GNSS still published"
-                          << "  total=" << frame_info.torn_image_count
+                std::cout << (warn ? "[api] TORN SUSPECT (" : "[api] TORN IMAGE (")
+                          << seam_rows
+                          << (IsSmartSensProfile(prof) ? " suspect DMA boundaries"
+                                                       : " seam rows across planes")
+                          << ", metadata intact): "
+                          << (warn ? "image_valid=true (warn only)"
+                                   : "image_valid=false, IMU/GNSS still published")
+                          << (warn ? "  dropped=" : "  total=") << frame_info.torn_image_count
                           << std::endl;
               } else {
                 ++frame_info.torn_image_suppressed;
